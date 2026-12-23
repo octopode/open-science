@@ -15,6 +15,7 @@ pub mod agent_keys;
 pub mod artifact_file;
 pub mod audit;
 pub mod browser_mcp_proxy;
+pub mod connectors;
 pub mod debug_log;
 pub mod env;
 pub mod examples;

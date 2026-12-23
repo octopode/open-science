@@ -179,6 +179,8 @@ struct Shared {
     /// id. Same ownership rule as `remote_acp`, and cancelled with it when
     /// access is withdrawn.
     remote_logins: Mutex<HashMap<String, RemoteLogin>>,
+    /// The one connector OAuth sign-in in flight, if any (`/v1/connectors`).
+    oauth_attempt: Mutex<Option<crate::connectors::OauthAttempt>>,
     /// Live file tickets: id → (issued, resolved absolute path). See `issue_ticket`.
     tickets: Mutex<HashMap<String, (Instant, PathBuf)>>,
     /// Open browser-tab streams (`GET /v1/mux`), by id. See `mux_open`.
@@ -564,6 +566,13 @@ fn close_remote_terminals(shared: &Shared, terminals: Option<&Arc<dyn Terminals>
 /// Kill every ACP agent child a web client started, and cancel every
 /// agent-account sign-in it was running. Called from the same places as
 /// `close_remote_terminals`: a revoked client leaves nothing running behind it.
+/// Forget the in-flight connector sign-in, if any: called from the same
+/// places as `close_remote_acp` (gateway stop, read-only, token rotation).
+/// The sidecar's own attempt cannot be cancelled and expires on its own.
+fn close_remote_connectors(shared: &Shared) {
+    *shared.oauth_attempt.lock().unwrap() = None;
+}
+
 fn close_remote_acp(shared: &Shared, acp: Option<&Arc<dyn Acp>>) {
     let ids: Vec<String> = shared.remote_acp.lock().unwrap().drain().map(|(id, _)| id).collect();
     let logins: Vec<String> = shared.remote_logins.lock().unwrap().drain().map(|(id, _)| id).collect();
@@ -628,6 +637,7 @@ pub fn start_at(
         remote_terminals: Mutex::new(HashSet::new()),
         remote_acp: Mutex::new(HashMap::new()),
         remote_logins: Mutex::new(HashMap::new()),
+        oauth_attempt: Mutex::new(None),
         tickets: Mutex::new(HashMap::new()),
         muxes: Mutex::new(HashMap::new()),
         agent_sends: Mutex::new(HashMap::new()),
@@ -710,6 +720,7 @@ pub fn stop(env: &Env, state: &GatewayState) {
     r.stop.store(true, Ordering::Relaxed);
     close_remote_terminals(&r.shared, state.terminals.as_ref());
     close_remote_acp(&r.shared, state.acp.as_ref());
+    close_remote_connectors(&r.shared);
     // A recorded port that nothing is listening on would send `osd` to a dead
     // address, so clear it — but ONLY if it is still ours. The desktop app and
     // an `osd server` share this file: whichever bound last owns the record, and
@@ -959,6 +970,18 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
                 Some(field("account").map_or_else(|| "new account".into(), |a| format!("sign in again as {a}"))),
             ),
             ("DELETE", ["acp", "login", _]) => call("acp.login_stop", id(2), None),
+            // Connector writes carry what runs or connects and which env NAMES
+            // are set — never a value. The OAuth paste is a credential in
+            // flight and is deliberately NOT recorded beyond its happening.
+            ("PUT", ["connectors", _]) => call(
+                "connector.add",
+                id(1),
+                crate::connectors::check_entry(&body()).ok().map(|line| crate::audit::clip(&line, 500)),
+            ),
+            ("DELETE", ["connectors", _]) => call("connector.remove", id(1), None),
+            ("POST", ["connectors", _, "oauth"]) => call("connector.oauth_start", id(1), None),
+            ("POST", ["connectors", _, "oauth", "callback"]) => call("connector.oauth_callback", id(1), None),
+            ("DELETE", ["connectors", _, "oauth"]) => call("connector.oauth_forget", id(1), None),
             ("POST", ["acp", "accounts", "select"]) => call(
                 "acp.account_select",
                 field("kind"),
@@ -2056,6 +2079,19 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             }
             respond_json(stream, 200, "{\"ok\":true}")
         }
+        // Connectors (Settings › Connectors from a browser): the owner reads,
+        // elevation writes, and a remote server's OAuth sign-in completes by
+        // paste (see `connectors.rs` for why). Named accounts see none of it.
+        (_, ["connectors", ..]) if matches!(who, Principal::User { .. }) => {
+            respond_json(stream, 403, &err_json("connectors are the desktop owner's"))
+        }
+        ("GET", ["connectors"]) => connectors_list(stream, ctx),
+        ("PUT", ["connectors", name]) => connector_put(stream, req, ctx, name),
+        ("DELETE", ["connectors", name]) => connector_delete(stream, req, ctx, name),
+        ("POST", ["connectors", name, "oauth"]) => connector_oauth_start(stream, req, ctx, name),
+        ("GET", ["connectors", name, "oauth"]) => connector_oauth_status(stream, ctx, name),
+        ("POST", ["connectors", name, "oauth", "callback"]) => connector_oauth_paste(stream, req, ctx, name),
+        ("DELETE", ["connectors", name, "oauth"]) => connector_oauth_forget(stream, req, ctx, name),
         ("POST", ["screens"]) => screen_new(stream, req, ctx, who),
         ("POST", ["screens", id, "panes"]) => {
             let pane = match pane_of(&serde_json::from_slice(&req.body).unwrap_or_default()) {
@@ -2117,6 +2153,9 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["opencode-config"]) => match crate::runtime::read_opencode_config(&ctx.env) {
             Ok(mut cfg) => {
                 redact_secrets(&mut cfg);
+                // Key-name heuristics miss names like GEOMCP_EMAIL and never
+                // look inside arrays; connector entries are masked by shape.
+                crate::connectors::mask_mcp(&mut cfg);
                 respond_json(stream, 200, &cfg.to_string());
             }
             Err(e) => respond_json(stream, 500, &err_json(&e)),
@@ -2972,6 +3011,251 @@ fn acp_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, rest: &
 }
 
 /// A gateway-minted sign-in relay id: `wl` + 16 hex, like `valid_acp_id`.
+// ---- Connectors: Settings › Connectors over the gateway ----
+
+/// The sidecar's `/api/mcp` rows for the host's workspace: name, status and,
+/// for a remote server, the integration id its sign-in starts with.
+fn mcp_rows(ctx: &Ctx) -> Result<Vec<serde_json::Value>, (u16, String)> {
+    let dir = crate::runtime::workspace_dir(&ctx.env).map_err(|e| (500, e))?;
+    let dir = dir.to_string_lossy().into_owned();
+    let list = upstream_json(upstream_get(ctx, "/api/mcp", &[(LOCATION, &dir)]))?;
+    Ok(list.as_array().cloned().unwrap_or_default())
+}
+
+/// `GET /v1/connectors` — every configured connector with its live status.
+/// Values never leave: a local entry shows its program and env NAMES, a remote
+/// one its URL. The runtime being down degrades status to "unknown", it does
+/// not hide the list.
+fn connectors_list(stream: &mut TcpStream, ctx: &Ctx) {
+    let cfg = match crate::runtime::read_opencode_config(&ctx.env) {
+        Ok(c) => c,
+        Err(e) => return respond_json(stream, 500, &err_json(&e)),
+    };
+    let status: std::collections::HashMap<String, serde_json::Value> = mcp_rows(ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| Some((r["name"].as_str()?.to_string(), r)))
+        .collect();
+    let mut rows = Vec::new();
+    if let Some(entries) = cfg.get("mcp").and_then(|v| v.as_object()) {
+        for (name, entry) in entries {
+            let live = status.get(name);
+            rows.push(serde_json::json!({
+                "name": name,
+                "type": entry["type"],
+                "url": entry.get("url"),
+                "program": entry["command"][0].as_str(),
+                "envNames": entry.get("environment").and_then(|e| e.as_object())
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+                "enabled": entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                "status": live.map_or("unknown", |r| r["status"]["status"].as_str().unwrap_or("unknown")),
+                "error": live.and_then(|r| r["status"]["error"].as_str()),
+                "canSignIn": live.is_some_and(|r| r["integrationID"].as_str().is_some()),
+            }));
+        }
+    }
+    respond_json(stream, 200, &serde_json::json!({ "connectors": rows }).to_string());
+}
+
+/// `PUT /v1/connectors/:name {entry}` — write one `mcp.<name>` entry, exactly
+/// as the desktop window would. Owner-power by design; shape-checked, and a
+/// masked read can never be written back.
+fn connector_put(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    if !crate::connectors::valid_name(name) {
+        return respond_json(stream, 400, &err_json("not a connector name"));
+    }
+    let entry: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    if let Err(e) = crate::connectors::check_entry(&entry) {
+        return respond_json(stream, 400, &err_json(&e));
+    }
+    match crate::runtime::patch_opencode_config(&ctx.env, serde_json::json!({ "mcp": { name: entry } })) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 500, &err_json(&e)),
+    }
+}
+
+/// `DELETE /v1/connectors/:name` — remove the entry. OpenCode may keep the
+/// server's OAuth tokens in its own store; that matches the desktop's Remove.
+fn connector_delete(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    if !crate::connectors::valid_name(name) {
+        return respond_json(stream, 400, &err_json("not a connector name"));
+    }
+    match crate::runtime::remove_config_entry(&ctx.env, "mcp".into(), name.into()) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+/// `POST /v1/connectors/:name/oauth` — start the sidecar's OAuth sign-in for a
+/// remote server and remember the one attempt in flight. The response carries
+/// the provider URL for the user's own browser; the sidecar's loopback
+/// listener port stays private to the gateway.
+fn connector_oauth_start(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    if !crate::connectors::valid_name(name) {
+        return respond_json(stream, 400, &err_json("not a connector name"));
+    }
+    {
+        // One at a time: the pasted callback must belong to exactly one
+        // attempt, and the sidecar holds each attempt's port until it expires.
+        let held = ctx.shared.oauth_attempt.lock().unwrap();
+        if let Some(a) = held.as_ref().filter(|a| !a.expired()) {
+            return respond_json(
+                stream,
+                409,
+                &serde_json::json!({
+                    "error": format!("a sign-in for {} is already running; finish it or wait for it to expire", a.name),
+                    "expires": a.expires,
+                })
+                .to_string(),
+            );
+        }
+    }
+    let integration = match mcp_rows(ctx) {
+        Ok(rows) => match rows
+            .iter()
+            .find(|r| r["name"] == name)
+            .and_then(|r| r["integrationID"].as_str())
+            .map(str::to_string)
+        {
+            Some(i) => i,
+            None => return respond_json(stream, 400, &err_json("that connector offers no sign-in")),
+        },
+        Err((code, e)) => return respond_json(stream, code, &err_json(&e)),
+    };
+    let body = serde_json::json!({ "methodID": integration }).to_string();
+    let path = format!("/api/integration/{integration}/connect/oauth");
+    let data = match upstream_json(upstream_post(ctx, &path, &[], &body)) {
+        Ok(d) => d,
+        Err((code, e)) => return respond_json(stream, code, &err_json(&e)),
+    };
+    let (Some(url), Some(attempt)) = (data["url"].as_str(), data["attemptID"].as_str()) else {
+        return respond_json(stream, 502, &err_json("the runtime started no sign-in"));
+    };
+    let Some(port) = crate::connectors::redirect_port(url) else {
+        return respond_json(stream, 502, &err_json("the sign-in's callback is not loopback"));
+    };
+    let expires = crate::connectors::now_secs() + 600;
+    *ctx.shared.oauth_attempt.lock().unwrap() = Some(crate::connectors::OauthAttempt {
+        name: name.to_string(),
+        integration,
+        attempt: attempt.to_string(),
+        port,
+        expires,
+    });
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({ "url": url, "expires": expires, "mode": data["mode"] }).to_string(),
+    );
+}
+
+/// `GET /v1/connectors/:name/oauth` — the running sign-in's state, from the
+/// sidecar's own attempt endpoint.
+fn connector_oauth_status(stream: &mut TcpStream, ctx: &Ctx, name: &str) {
+    let attempt = ctx.shared.oauth_attempt.lock().unwrap().clone();
+    let Some(a) = attempt.filter(|a| a.name == name) else {
+        return respond_json(stream, 404, &err_json("no sign-in is running for that connector"));
+    };
+    if a.expired() {
+        close_remote_connectors(&ctx.shared);
+        return respond_json(stream, 200, "{\"status\":\"expired\"}");
+    }
+    let path = format!("/api/integration/{}/connect/oauth/{}", a.integration, a.attempt);
+    match upstream_json(upstream_get(ctx, &path, &[])) {
+        Ok(d) => respond_json(
+            stream,
+            200,
+            &serde_json::json!({ "status": d["status"], "message": d["message"] }).to_string(),
+        ),
+        Err((code, e)) => respond_json(stream, code, &err_json(&e)),
+    }
+}
+
+/// The client the pasted callback is forwarded with: never follows redirects,
+/// and gives the sidecar's single-shot listener ten seconds.
+fn paste_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("a bare client builds")
+    })
+}
+
+/// `POST /v1/connectors/:name/oauth/callback {url}` — the paste relay. The
+/// pasted address is reduced to its query and forwarded, once, to the
+/// attempt's own loopback listener; the query carries the one-time code and is
+/// never logged or audited. The listener answers one request and closes, so
+/// the attempt is consumed here whatever the outcome.
+fn connector_oauth_paste(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(pasted) = json_str_field(&req.body, "url") else {
+        return respond_json(stream, 400, &err_json("paste the address as {\"url\": \"…\"}"));
+    };
+    let taken = {
+        let mut held = ctx.shared.oauth_attempt.lock().unwrap();
+        match held.as_ref() {
+            Some(a) if a.name == name && !a.expired() => held.take(),
+            Some(a) if a.name != name => {
+                return respond_json(stream, 409, &err_json("the running sign-in belongs to another connector"))
+            }
+            _ => None,
+        }
+    };
+    let Some(a) = taken else {
+        return respond_json(stream, 404, &err_json("no sign-in is running: start it again"));
+    };
+    let query = match crate::connectors::pasted_query(&pasted, a.port) {
+        Ok(q) => q,
+        Err(e) => {
+            // The paste was wrong, not the attempt: put it back for a retry.
+            *ctx.shared.oauth_attempt.lock().unwrap() = Some(a);
+            return respond_json(stream, 400, &err_json(&e));
+        }
+    };
+    let sent = paste_client()
+        .get(format!("http://127.0.0.1:{}/callback?{query}", a.port))
+        .send();
+    if sent.is_err() {
+        return respond_json(stream, 502, &err_json("the sign-in's window is gone: start it again"));
+    }
+    // What matters now is the attempt's verdict, not the listener's HTML.
+    let path = format!("/api/integration/{}/connect/oauth/{}", a.integration, a.attempt);
+    match upstream_json(upstream_get(ctx, &path, &[])) {
+        Ok(d) => respond_json(
+            stream,
+            200,
+            &serde_json::json!({ "status": d["status"], "message": d["message"] }).to_string(),
+        ),
+        Err((code, e)) => respond_json(stream, code, &err_json(&e)),
+    }
+}
+
+/// `DELETE /v1/connectors/:name/oauth` — forget the gateway's attempt record.
+fn connector_oauth_forget(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let mut held = ctx.shared.oauth_attempt.lock().unwrap();
+    if held.as_ref().is_some_and(|a| a.name == name) {
+        *held = None;
+    }
+    respond_json(stream, 200, "{\"ok\":true}")
+}
+
 fn valid_login_id(id: &str) -> bool {
     id.len() == 18 && id.starts_with("wl") && id.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
 }
@@ -4319,6 +4603,7 @@ pub fn set_gateway_config(
                 }
                 if !p.enabled || !run.acp || run.mode == "read-only" {
                     close_remote_acp(&r.shared, state.acp.as_ref());
+                    close_remote_connectors(&r.shared);
                 }
                 true
             }
@@ -4347,6 +4632,7 @@ pub fn regenerate_gateway_token(env: &Env, state: &GatewayState) -> Result<Gatew
         // opened with the old one go with it.
         close_remote_terminals(&r.shared, state.terminals.as_ref());
         close_remote_acp(&r.shared, state.acp.as_ref());
+        close_remote_connectors(&r.shared);
     }
     Ok(status_of(env, state))
 }
@@ -4779,6 +5065,95 @@ mod tests {
     /// The owner passphrase elevates the token; elevation gates every new
     /// write (settings owner-apply, memory, agent models) and nothing
     /// client-supplied can stand in for it.
+    #[test]
+    fn connectors_are_owner_read_elevated_write_and_values_never_leave() {
+        let (env, dir) = env_with_recorded_port("connectors", None);
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        crate::runtime::set_workspace_base(&env, dir.join("base").to_string_lossy().to_string()).unwrap();
+        crate::web_accounts::set_password(&env, "guest", "a long password").unwrap();
+        crate::web_accounts::owner_set(&env, "open sesame now").unwrap();
+        // A configured connector with a key, as the desktop would write it.
+        crate::runtime::patch_opencode_config(
+            &env,
+            serde_json::json!({ "mcp": { "geo": {
+                "type": "local",
+                "command": ["/usr/bin/python", "-m", "geo", "--flag", "arg-secret"],
+                "environment": { "GEOMCP_EMAIL": "who@example.edu", "MP_API_KEY": "sk-value" },
+                "enabled": true,
+            }}}),
+        )
+        .unwrap();
+        let p = read_persisted(&env);
+        let state = GatewayState::default();
+        let port = start_at(&env, &state, &effective(&p), None).unwrap();
+
+        // A named account sees nothing of it.
+        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"guest","password":"a long password"}"#);
+        let guest = format!("Bearer {}", serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap());
+        let (status, body) = call_as(port, "GET", "/v1/connectors", Some(&guest), "");
+        assert_eq!(status, 403, "{body}");
+
+        // The owner's list names the env keys, never a value, and the runtime
+        // being down reads as status "unknown", not as an error.
+        let (status, body) = call(port, "GET", "/v1/connectors", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("GEOMCP_EMAIL") && body.contains("MP_API_KEY"), "{body}");
+        assert!(!body.contains("who@example.edu") && !body.contains("sk-value"), "{body}");
+        assert!(!body.contains("arg-secret"), "{body}");
+        assert!(body.contains("\"status\":\"unknown\""), "{body}");
+
+        // The config read masks connector values by shape, key names aside.
+        let (_, cfg) = call(port, "GET", "/v1/opencode-config", "");
+        assert!(!cfg.contains("who@example.edu") && !cfg.contains("sk-value") && !cfg.contains("arg-secret"), "{cfg}");
+        assert!(cfg.contains("/usr/bin/python"), "{cfg}");
+
+        // Writes take the owner passphrase, not just the token.
+        let entry = r#"{"type":"remote","url":"https://mcp.example.org/","enabled":true}"#;
+        let (status, body) = call(port, "PUT", "/v1/connectors/pp", entry);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("elevate"), "{body}");
+        let (_, lift) = call(port, "POST", "/v1/owner/elevate", r#"{"passphrase":"open sesame now"}"#);
+        let lift = serde_json::from_str::<serde_json::Value>(&lift).unwrap()["token"].as_str().unwrap().to_string();
+        let lifted = format!("x-osd-elevation: {lift}\r\n");
+
+        let (status, body) = call_with(port, "PUT", "/v1/connectors/pp", &lifted, entry);
+        assert_eq!(status, 200, "{body}");
+        let written = crate::runtime::read_opencode_config(&env).unwrap();
+        assert_eq!(written["mcp"]["pp"]["url"], "https://mcp.example.org/");
+
+        // A masked read can never be written back over a real value.
+        let masked = r#"{"type":"local","command":["/usr/bin/python","__redacted__"],"environment":{}}"#;
+        let (status, body) = call_with(port, "PUT", "/v1/connectors/geo", &lifted, masked);
+        assert_eq!(status, 400, "{body}");
+        // Names are config keys, path segments and audit targets.
+        let (status, _) = call_with(port, "PUT", "/v1/connectors/bad*name", &lifted, entry);
+        assert_eq!(status, 400);
+
+        // Sign-in plumbing without a runtime: start fails loudly, status and
+        // paste say no sign-in is running.
+        let (status, body) = call_with(port, "POST", "/v1/connectors/pp/oauth", &lifted, "{}");
+        assert_eq!(status, 502, "{body}");
+        let (status, body) = call(port, "GET", "/v1/connectors/pp/oauth", "");
+        assert_eq!(status, 404, "{body}");
+        let (status, body) = call_with(
+            port,
+            "POST",
+            "/v1/connectors/pp/oauth/callback",
+            &lifted,
+            r#"{"url":"http://127.0.0.1:1234/callback?code=x&state=y"}"#,
+        );
+        assert_eq!(status, 404, "{body}");
+
+        // Remove takes elevation too, and really removes.
+        let (status, body) = call(port, "DELETE", "/v1/connectors/pp", "");
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = call_with(port, "DELETE", "/v1/connectors/pp", &lifted, "");
+        assert_eq!(status, 200, "{body}");
+        assert!(crate::runtime::read_opencode_config(&env).unwrap()["mcp"]["pp"].is_null());
+
+        stop(&env, &state);
+    }
+
     #[test]
     fn owner_elevation_gates_the_web_settings_writes() {
         let (env, dir) = env_with_recorded_port("elevate", None);
@@ -6064,6 +6439,7 @@ mod tests {
                 remote_terminals: Mutex::new(HashSet::new()),
                 remote_acp: Mutex::new(HashMap::new()),
                 remote_logins: Mutex::new(HashMap::new()),
+                oauth_attempt: Mutex::new(None),
                 tickets: Mutex::new(HashMap::new()),
                 muxes: Mutex::new(HashMap::new()),
                 agent_sends: Mutex::new(HashMap::new()),
