@@ -59,7 +59,9 @@ import {
   probeEndpointModels,
   type ProbedModel,
 } from "@/lib/tauri";
-import { useSetupStore } from "@/lib/setup";
+import { signInMcp, useSetupStore } from "@/lib/setup";
+import { deleteConnector, oauthPaste, oauthSettle, oauthStart, putConnector } from "@/lib/webConnectors";
+import { elevationLive, needsElevation, useElevationStore } from "@/lib/webSettings";
 import { isGatewayWeb } from "@/lib/webMode";
 import { customProviderId } from "@/lib/customProviderId";
 import { listProvidersWithAvailability } from "@/lib/zenModels";
@@ -84,7 +86,7 @@ import { WebRegistrySection } from "@/components/settings/WebRegistrySection";
 import { Row, Section, Switch } from "@/components/settings/Section";
 import { isDesktopOnlySection, resolveSection } from "@/components/settings/sections";
 import { chipCls, inputCls, selectCls } from "@/components/settings/inputCls";
-import { SCIENCE_CONNECTORS } from "@/lib/scienceConnectors";
+import { SCIENCE_CONNECTORS, connectorConfig } from "@/lib/scienceConnectors";
 import {
   BROWSER_MCP_ID,
   BROWSER_DISPLAY_NAMES,
@@ -271,6 +273,13 @@ function SettingsPageContent() {
   const [savingPy, setSavingPy] = useState(false);
   // API keys typed for key-requiring connectors, keyed by connector id.
   const [connectorKeys, setConnectorKeys] = useState<Record<string, string>>({});
+  // A remote connector's sign-in from the browser: the provider tab is open
+  // and the user owes us the callback address it dead-ends on.
+  const [mcpSignIn, setMcpSignIn] = useState<{ name: string; paste: string; busy: boolean } | null>(null);
+  useElevationStore((st) => st.until);
+  const connectorsLocked = isGatewayWeb && !elevationLive();
+  // Writes from a browser need the owner (webUser sees none of this section).
+  const canManageMcp = isTauri || (isGatewayWeb && !webUser);
 
   // Add-MCP-server form.
   const [mName, setMName] = useState("");
@@ -836,12 +845,17 @@ function SettingsPageContent() {
         toast.error(t("toast.mcpFieldsRequired"));
         return;
       }
-      await getClient()!.addMcpServer(
-        name,
+      const entry =
         mType === "local"
-          ? { type: "local", command: target.split(/\s+/), enabled: true }
-          : { type: "remote", url: target, enabled: true },
-      );
+          ? { type: "local" as const, command: target.split(/\s+/), enabled: true }
+          : { type: "remote" as const, url: target, enabled: true };
+      // A browser writes through the gateway's elevated connector route; the
+      // desktop writes the config file directly, as ever.
+      if (isGatewayWeb) {
+        await putConnector(name, entry);
+      } else {
+        await getClient()!.addMcpServer(name, entry);
+      }
       toast.success(t("toast.mcpAdded", { name }));
       setMName("");
       setMTarget("");
@@ -889,10 +903,58 @@ function SettingsPageContent() {
 
   const removeMcp = (name: string) =>
     run(t("toast.couldNotRemoveMcp"), async () => {
-      await removeConfigEntry("mcp", name);
-      await useRuntimeStore.getState().connectRetry();
+      if (isGatewayWeb) {
+        await deleteConnector(name);
+      } else {
+        await removeConfigEntry("mcp", name);
+        await useRuntimeStore.getState().connectRetry();
+      }
       toast.success(t("toast.mcpRemoved", { name }));
     });
+
+  // A remote connector's sign-in. On the desktop the system browser comes
+  // back to the sidecar's own loopback callback; from a gateway web client
+  // that callback is unreachable, so the user pastes the address their
+  // browser dead-ends on and the gateway forwards its query to the host.
+  const mcpSignInErr = (e: unknown) =>
+    toast.error(needsElevation(e) ? t("web.needsUnlock") : e instanceof Error ? e.message : String(e));
+
+  const startWebMcpSignIn = async (name: string) => {
+    try {
+      const { url } = await oauthStart(name);
+      window.open(url, "_blank", "noopener");
+      setMcpSignIn({ name, paste: "", busy: false });
+    } catch (e) {
+      mcpSignInErr(e);
+    }
+  };
+
+  const completeWebMcpSignIn = async () => {
+    const flow = mcpSignIn;
+    if (!flow || !flow.paste.trim() || flow.busy) return;
+    setMcpSignIn({ ...flow, busy: true });
+    try {
+      const state = await oauthSettle(flow.name, await oauthPaste(flow.name, flow.paste.trim()));
+      if (state.status === "complete") {
+        toast.success(t("mcp.signInDone", { name: flow.name }));
+      } else {
+        toast.error(t("mcp.signInFailed", { message: state.message || state.status }));
+      }
+      setMcpSignIn(null);
+      await refreshAll();
+    } catch (e) {
+      mcpSignInErr(e);
+      setMcpSignIn((cur) => (cur && cur.name === flow.name ? { ...cur, busy: false } : cur));
+    }
+  };
+
+  const signInMcpRow = (name: string) => {
+    if (isGatewayWeb) return void startWebMcpSignIn(name);
+    void run(t("toast.mcpSignInFailed"), async () => {
+      await signInMcp(name);
+      toast.success(t("mcp.signInDone", { name }));
+    });
+  };
 
   const importLogin = () =>
     run(t("toast.importFailed"), async () => {
@@ -1607,6 +1669,7 @@ function SettingsPageContent() {
         )}
 
         {/* ---- MCP servers ---- */}
+        {section === "connectors" && isGatewayWeb && !webUser && <OwnerUnlock />}
         {section === "connectors" && (
         <Section title={t("mcp.title")} hint={t("mcp.hint")} flush>
           {!connected ? (
@@ -1614,8 +1677,10 @@ function SettingsPageContent() {
           ) : (
             <div>
               {/* Curated open-source science connectors — one-click enable. */}
-              {isTauri &&
-                SCIENCE_CONNECTORS.filter((c) => !mcpServers.some((s) => s.name === c.id)).map(
+              {canManageMcp &&
+                SCIENCE_CONNECTORS.filter(
+                  (c) => !mcpServers.some((s) => s.name === c.id) && (isTauri || c.type === "remote"),
+                ).map(
                   (c) => {
                     // Only a local connector takes an API key — narrow once so the
                     // rest of this card can read plain optional fields either way.
@@ -1647,8 +1712,20 @@ function SettingsPageContent() {
                           </div>
                           <button
                             className={btnAccent("h-8")}
-                            onClick={() => void enableConnector(c.id)}
-                            disabled={enablingConnector !== null || busy || keyMissing}
+                            onClick={() =>
+                              isGatewayWeb
+                                ? void (async () => {
+                                    try {
+                                      await putConnector(c.id, connectorConfig(c));
+                                      await refreshAll();
+                                      await startWebMcpSignIn(c.id);
+                                    } catch (e) {
+                                      mcpSignInErr(e);
+                                    }
+                                  })()
+                                : void enableConnector(c.id)
+                            }
+                            disabled={enablingConnector !== null || busy || keyMissing || connectorsLocked}
                             title={keyMissing ? t("mcp.enterKeyFirstTitle") : undefined}
                           >
                             {enablingConnector === c.id ? (
@@ -1750,15 +1827,66 @@ function SettingsPageContent() {
                   <span className="max-w-[260px] flex-1 truncate text-right font-mono text-[11px] text-muted/70">
                     {mcpTarget(s)}
                   </span>
+                  {s.config?.type === "remote" && s.status !== "connected" && canManageMcp && (
+                    <button
+                      className="shrink-0 text-xs text-accent transition-colors hover:underline disabled:opacity-50"
+                      onClick={() => signInMcpRow(s.name)}
+                      disabled={busy || connectorsLocked || mcpSignIn !== null}
+                    >
+                      {t("mcp.signIn")}
+                    </button>
+                  )}
                   <button
-                    className="shrink-0 text-xs text-muted transition-colors hover:text-error"
+                    className="shrink-0 text-xs text-muted transition-colors hover:text-error disabled:opacity-50"
                     onClick={() => void removeMcp(s.name)}
-                    disabled={busy}
+                    disabled={busy || (isGatewayWeb && connectorsLocked)}
                   >
                     {t("common:actions.remove")}
                   </button>
                 </div>
               ))}
+              {/* The pasted callback completes a browser sign-in: the provider
+                  left this user's browser on a dead 127.0.0.1 page whose
+                  address only the desktop's own listener understands. */}
+              {mcpSignIn && (
+                <div className="space-y-2 border-t border-faint bg-surface-2/50 p-3">
+                  <p className="text-xs leading-relaxed text-muted">
+                    {t("mcp.pasteHint", { name: mcpSignIn.name })}
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      value={mcpSignIn.paste}
+                      onChange={(e) =>
+                        setMcpSignIn((cur) => (cur ? { ...cur, paste: e.target.value } : cur))
+                      }
+                      onKeyDown={(e) => e.key === "Enter" && void completeWebMcpSignIn()}
+                      placeholder={t("mcp.pastePlaceholder")}
+                      className={inputCls("flex-1 font-mono")}
+                      disabled={mcpSignIn.busy}
+                    />
+                    <button
+                      className={btnAccent()}
+                      onClick={() => void completeWebMcpSignIn()}
+                      disabled={mcpSignIn.busy || !mcpSignIn.paste.trim()}
+                    >
+                      {mcpSignIn.busy ? (
+                        <>
+                          <Loader2 size={12} className="animate-spin" /> {t("mcp.finishing")}
+                        </>
+                      ) : (
+                        t("mcp.finishSignIn")
+                      )}
+                    </button>
+                    <button
+                      className="shrink-0 text-xs text-muted hover:text-text"
+                      onClick={() => setMcpSignIn(null)}
+                      disabled={mcpSignIn.busy}
+                    >
+                      {t("common:actions.cancel")}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div
                 className={cn(
@@ -1793,7 +1921,11 @@ function SettingsPageContent() {
                     }
                     className={inputCls("flex-1 font-mono")}
                   />
-                  <button className={btnAccent()} onClick={() => void addMcp()} disabled={busy}>
+                  <button
+                    className={btnAccent()}
+                    onClick={() => void addMcp()}
+                    disabled={busy || connectorsLocked}
+                  >
                     {t("mcp.addServer")}
                   </button>
                 </div>

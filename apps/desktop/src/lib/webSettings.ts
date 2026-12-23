@@ -68,7 +68,7 @@ export function needsElevation(e: unknown): boolean {
 
 const NEEDS_ELEVATION_MESSAGE = "owner passphrase needed";
 
-async function gateway(method: string, path: string, body?: unknown): Promise<Response> {
+export async function gateway(method: string, path: string, body?: unknown): Promise<Response> {
   const token = gatewayToken();
   const lift = storedElevation();
   return fetch(`${gatewayOrigin()}${path}`, {
@@ -82,7 +82,7 @@ async function gateway(method: string, path: string, body?: unknown): Promise<Re
   });
 }
 
-async function refuse(res: Response): Promise<Error> {
+export async function refuse(res: Response): Promise<Error> {
   const detail = (await res.json().catch(() => ({}))) as { error?: string; elevate?: boolean; retryAfter?: number };
   if (detail.elevate) {
     // The host no longer honors what this tab holds — it expired, or the

@@ -215,7 +215,14 @@
     "commandPlaceholder": "Command — e.g. npx -y @playwright/mcp",
     "urlPlaceholder": "URL — e.g. https://example.com/mcp",
     "invalidConfig": "invalid",
-    "addServer": "Add server"
+    "addServer": "Add server",
+    "signIn": "Sign in",
+    "signInDone": "{{name}} signed in",
+    "signInFailed": "Sign-in failed: {{message}}",
+    "pasteHint": "Approve {{name}} in the tab that opened. Your browser will end on an unreachable 127.0.0.1 page — copy that page's address and paste it here.",
+    "finishSignIn": "Finish sign-in",
+    "finishing": "Finishing…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "Browser control",
@@ -347,7 +354,8 @@
     "couldNotSetProxy": "Could not apply the proxy setting",
     "proxyApplied": "Proxy setting applied",
     "mirrorSaved": "Mirror settings saved",
-    "couldNotSetMirror": "Could not save mirror settings"
+    "couldNotSetMirror": "Could not save mirror settings",
+    "mcpSignInFailed": "Sign-in failed"
   },
   "dataFlow": {
     "title": "Privacy & data flow",

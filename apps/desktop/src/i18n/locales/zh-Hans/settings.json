@@ -214,7 +214,14 @@
     "commandPlaceholder": "命令 — 例如 npx -y @playwright/mcp",
     "urlPlaceholder": "URL — 例如 https://example.com/mcp",
     "invalidConfig": "无效",
-    "addServer": "添加服务器"
+    "addServer": "添加服务器",
+    "signIn": "登录",
+    "signInDone": "{{name}} 已登录",
+    "signInFailed": "登录失败：{{message}}",
+    "pasteHint": "在打开的标签页中授权 {{name}}。浏览器最后会停在一个无法访问的 127.0.0.1 页面——复制该页面的地址并粘贴到这里。",
+    "finishSignIn": "完成登录",
+    "finishing": "正在完成…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "浏览器控制",
@@ -322,7 +329,8 @@
     "couldNotSetProxy": "无法应用代理设置",
     "proxyApplied": "代理设置已生效",
     "mirrorSaved": "镜像设置已保存",
-    "couldNotSetMirror": "无法保存镜像设置"
+    "couldNotSetMirror": "无法保存镜像设置",
+    "mcpSignInFailed": "登录失败"
   },
   "dataFlow": {
     "title": "隐私与数据流",

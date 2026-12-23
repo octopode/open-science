@@ -215,7 +215,14 @@
     "commandPlaceholder": "Commande — p. ex. npx -y @playwright/mcp",
     "urlPlaceholder": "URL — p. ex. https://example.com/mcp",
     "invalidConfig": "non valide",
-    "addServer": "Ajouter un serveur"
+    "addServer": "Ajouter un serveur",
+    "signIn": "Se connecter",
+    "signInDone": "{{name}} connecté",
+    "signInFailed": "Échec de la connexion : {{message}}",
+    "pasteHint": "Autorisez {{name}} dans l'onglet ouvert. Votre navigateur aboutira sur une page 127.0.0.1 inaccessible — copiez son adresse et collez-la ici.",
+    "finishSignIn": "Terminer la connexion",
+    "finishing": "En cours…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "Contrôle du navigateur",
@@ -323,7 +330,8 @@
     "couldNotSetProxy": "Impossible d’appliquer le réglage du proxy",
     "proxyApplied": "Réglage du proxy appliqué",
     "mirrorSaved": "Réglages de miroir enregistrés",
-    "couldNotSetMirror": "Impossible d’enregistrer les réglages de miroir"
+    "couldNotSetMirror": "Impossible d’enregistrer les réglages de miroir",
+    "mcpSignInFailed": "Échec de la connexion"
   },
   "dataFlow": {
     "title": "Confidentialité et flux de données",

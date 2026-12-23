@@ -74,6 +74,18 @@ async function waitForMcpConnected(name: string): Promise<boolean> {
   }
 }
 
+/** Sign an already-configured remote MCP server in, on the DESKTOP: open the
+ *  provider in the system browser and wait for the sidecar's own loopback
+ *  callback to land. (A gateway web client cannot reach that callback; its
+ *  sign-in goes through `lib/webConnectors.ts` and completes by paste.) */
+export async function signInMcp(name: string): Promise<void> {
+  const { authorizationUrl } = await getClient()!.startMcpOAuth(name);
+  await openExternal(authorizationUrl);
+  if (!(await waitForMcpConnected(name))) {
+    throw new Error("Sign-in did not complete in time");
+  }
+}
+
 export const useSetupStore = create<SetupState>((set, get) => ({
   jupyterBusy: false,
   connectorId: null,

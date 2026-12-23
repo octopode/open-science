@@ -107,10 +107,31 @@ describe("a desktop-only settings route reached by URL in the web client", () =>
     useRuntimeStore.setState(initialRuntime, true);
   });
 
-  it("names the section and says where it lives, offering no MCP write", async () => {
+  it("names the section and says where it lives, offering no browser write", async () => {
+    await renderAt("/settings/browser");
+
+    expect(screen.getByRole("heading", { level: 1, name: "Browser" })).toBeInTheDocument();
+    expect(screen.getByText("This section is available in the desktop app.")).toBeInTheDocument();
+  });
+
+  it("serves Connectors to the owner, with writes behind the unlock", async () => {
     await renderAt("/settings/connectors");
 
     expect(screen.getByRole("heading", { level: 1, name: "Connectors" })).toBeInTheDocument();
+    expect(
+      screen.queryByText("This section is available in the desktop app."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("MCP servers")).toBeInTheDocument();
+    // No passphrase set in this store ⇒ the unlock bar points at the desktop,
+    // and the add form's submit stays disabled.
+    expect(screen.getByText(/set an owner passphrase on the desktop/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add server" })).toBeDisabled();
+  });
+
+  it("keeps Connectors away from a named (guest) login", async () => {
+    useRuntimeStore.setState({ webUser: "alice" });
+    await renderAt("/settings/connectors");
+
     expect(screen.getByText("This section is available in the desktop app.")).toBeInTheDocument();
     expect(screen.queryByText("MCP servers")).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/Name — e.g. jupyter/)).not.toBeInTheDocument();

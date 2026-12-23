@@ -31,7 +31,10 @@ export const SETTINGS_SECTIONS = [
   // Proxy, download mirrors and Python: how this machine reaches the network
   // and runs tools. Which agent answers is under Agents.
   { key: "network", icon: IconApiOutlineRegular, desktopOnly: true, webOwner: true },
-  { key: "connectors", icon: IconCordisPluginOutlineRegular, desktopOnly: true },
+  // Connector entries are config the gateway can read and (elevated) write;
+  // a remote server's OAuth completes by paste. Provisioned local connectors
+  // and Jupyter still need the desktop shell and stay hidden on the web.
+  { key: "connectors", icon: IconCordisPluginOutlineRegular, desktopOnly: true, webOwner: true },
   { key: "browser", icon: IconGlobeOutlineRegular, desktopOnly: true },
   // Driving the apps on THIS machine: native permission state and a
   // helper window, neither of which the gateway can reach.

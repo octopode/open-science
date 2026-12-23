@@ -215,7 +215,14 @@
     "commandPlaceholder": "Comando — p. ej., npx -y @playwright/mcp",
     "urlPlaceholder": "URL — p. ej., https://example.com/mcp",
     "invalidConfig": "no válido",
-    "addServer": "Añadir servidor"
+    "addServer": "Añadir servidor",
+    "signIn": "Iniciar sesión",
+    "signInDone": "{{name}} conectado",
+    "signInFailed": "Error al iniciar sesión: {{message}}",
+    "pasteHint": "Autorice {{name}} en la pestaña abierta. Su navegador terminará en una página 127.0.0.1 inaccesible: copie esa dirección y péguela aquí.",
+    "finishSignIn": "Completar inicio de sesión",
+    "finishing": "Completando…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "Control del navegador",
@@ -323,7 +330,8 @@
     "couldNotSetProxy": "No se pudo aplicar la configuración del proxy",
     "proxyApplied": "Configuración del proxy aplicada",
     "mirrorSaved": "Configuración de espejo guardada",
-    "couldNotSetMirror": "No se pudo guardar la configuración de espejo"
+    "couldNotSetMirror": "No se pudo guardar la configuración de espejo",
+    "mcpSignInFailed": "Error al iniciar sesión"
   },
   "dataFlow": {
     "title": "Privacidad y flujo de datos",

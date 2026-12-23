@@ -214,7 +214,14 @@
     "commandPlaceholder": "コマンド — 例: npx -y @playwright/mcp",
     "urlPlaceholder": "URL — 例: https://example.com/mcp",
     "invalidConfig": "無効",
-    "addServer": "サーバーを追加"
+    "addServer": "サーバーを追加",
+    "signIn": "サインイン",
+    "signInDone": "{{name}} にサインインしました",
+    "signInFailed": "サインインに失敗しました: {{message}}",
+    "pasteHint": "開いたタブで {{name}} を承認してください。ブラウザは到達できない 127.0.0.1 のページで止まります。そのアドレスをコピーしてここに貼り付けてください。",
+    "finishSignIn": "サインインを完了",
+    "finishing": "完了中…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "ブラウザ制御",
@@ -322,7 +329,8 @@
     "couldNotSetProxy": "プロキシ設定を適用できませんでした",
     "proxyApplied": "プロキシ設定を適用しました",
     "mirrorSaved": "ミラー設定を保存しました",
-    "couldNotSetMirror": "ミラー設定を保存できませんでした"
+    "couldNotSetMirror": "ミラー設定を保存できませんでした",
+    "mcpSignInFailed": "サインインに失敗しました"
   },
   "dataFlow": {
     "title": "プライバシーとデータフロー",

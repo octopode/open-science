@@ -215,7 +215,14 @@
     "commandPlaceholder": "Befehl — z. B. npx -y @playwright/mcp",
     "urlPlaceholder": "URL — z. B. https://example.com/mcp",
     "invalidConfig": "ungültig",
-    "addServer": "Server hinzufügen"
+    "addServer": "Server hinzufügen",
+    "signIn": "Anmelden",
+    "signInDone": "{{name}} angemeldet",
+    "signInFailed": "Anmeldung fehlgeschlagen: {{message}}",
+    "pasteHint": "Bestätigen Sie {{name}} im geöffneten Tab. Ihr Browser endet auf einer nicht erreichbaren 127.0.0.1-Seite — kopieren Sie deren Adresse und fügen Sie sie hier ein.",
+    "finishSignIn": "Anmeldung abschließen",
+    "finishing": "Wird abgeschlossen…",
+    "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"
   },
   "browser": {
     "label": "Browsersteuerung",
@@ -323,7 +330,8 @@
     "couldNotSetProxy": "Proxy-Einstellung konnte nicht übernommen werden",
     "proxyApplied": "Proxy-Einstellung übernommen",
     "mirrorSaved": "Spiegel-Einstellungen gespeichert",
-    "couldNotSetMirror": "Spiegel-Einstellungen konnten nicht gespeichert werden"
+    "couldNotSetMirror": "Spiegel-Einstellungen konnten nicht gespeichert werden",
+    "mcpSignInFailed": "Anmeldung fehlgeschlagen"
   },
   "dataFlow": {
     "title": "Datenschutz & Datenfluss",
