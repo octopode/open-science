@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { isTauri, modalStatus, type ModalStatus } from "@/lib/tauri";
+import { isTauri } from "@/lib/tauri";
+import { modalStatus, type ModalStatus } from "@/lib/compute";
+import { isGatewayWeb } from "@/lib/webMode";
+import { useRuntimeStore } from "@/lib/runtime";
 import { cn } from "@/lib/cn";
 import { Section } from "./Section";
 
@@ -12,11 +15,14 @@ import { Section } from "./Section";
  */
 export function ModalCard() {
   const { t } = useTranslation(["settings", "common"]);
+  const webUser = useRuntimeStore((s) => s.webUser);
+  // The web client relays the detection to the desktop host (owner only).
+  const available = isTauri || (isGatewayWeb && !webUser);
   const [status, setStatus] = useState<ModalStatus | null>(null);
   const [checking, setChecking] = useState(false);
 
   const check = useCallback(async () => {
-    if (!isTauri) return;
+    if (!available) return;
     setChecking(true);
     try {
       setStatus(await modalStatus());
@@ -25,7 +31,7 @@ export function ModalCard() {
     } finally {
       setChecking(false);
     }
-  }, []);
+  }, [available]);
 
   useEffect(() => {
     void check();
@@ -39,7 +45,7 @@ export function ModalCard() {
       title={t("modal.title")}
       hint={t("modal.subtitle")}
       action={
-        isTauri ? (
+        available ? (
           <button
             className="inline-flex items-center gap-1 rounded-input border border-transparent bg-surface-2 px-2.5 py-1 text-[12px] text-muted transition-colors hover:bg-border/50 hover:text-text"
             onClick={() => void check()}
@@ -53,7 +59,7 @@ export function ModalCard() {
       }
     >
       <div className="text-[13px]">
-        {!isTauri ? (
+        {!available ? (
           <p className="text-muted">{t("modal.unavailable")}</p>
         ) : (
           <div className="flex items-start gap-2.5">

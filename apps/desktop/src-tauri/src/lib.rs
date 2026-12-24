@@ -7,6 +7,7 @@ mod cli_shim;
 mod debug_log;
 mod examples;
 mod gateway;
+mod host_ops;
 mod git_snapshot;
 mod compute;
 mod jupyter;

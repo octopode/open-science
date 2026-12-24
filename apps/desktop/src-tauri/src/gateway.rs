@@ -52,6 +52,7 @@ pub fn state_for(app: &AppHandle) -> GatewayState {
     GatewayState::new(assets, Some(on_sessions_changed))
         .with_terminals(Arc::new(crate::terminal::GatewayTerminals(app.clone())))
         .with_acp(Arc::new(crate::acp::GatewayAcp(app.clone())))
+        .with_host_ops(Arc::new(crate::host_ops::GatewayHostOps(app.clone())))
         .with_desktop_layout_listener(on_desktop_layout)
         .with_show_screen_listener(on_show_screen)
         .with_settings_listener(on_settings)

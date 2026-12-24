@@ -9,15 +9,9 @@
 // Settings, or the agent hitting a host it cannot reach mid-run. A pending
 // question always surfaces, because something is blocked until it is answered.
 import { create } from "zustand";
-import {
-  isTauri,
-  sshAnswer,
-  sshConnect,
-  sshDisconnect,
-  sshSessions,
-  sshSharingSupported,
-  type SshSession,
-} from "./tauri";
+import { isTauri, sshSessions, sshSharingSupported, type SshSession } from "./tauri";
+import { sshAnswer, sshConnect, sshDisconnect, sshState } from "./compute";
+import { isGatewayWeb } from "./webMode";
 
 interface SshState {
   /** Live state per host, mirrored from the `ssh:state` event. */
@@ -42,7 +36,46 @@ interface SshState {
 
 let started = false;
 
-export const useSshStore = create<SshState>((set, get) => ({
+/** The web client's substitute for the desktop's `ssh:state` events: poll the
+ *  gateway's snapshot each second, but only while something is actually in
+ *  motion — a connection authenticating, a prompt waiting, the dialog open. */
+let webPoll: ReturnType<typeof setTimeout> | null = null;
+
+export const useSshStore = create<SshState>((set, get) => {
+  // One snapshot in, from the desktop's `ssh:state` event or the web poll. A
+  // question nobody can see blocks the work that triggered it — so a pending
+  // prompt opens the dialog even if the user closed it, or if the connection
+  // was started by the agent rather than by hand; a finished sign-in closes it
+  // (the card takes over from there).
+  const apply = (payload: SshSession[]) => {
+    const sessions = Object.fromEntries(payload.map((s) => [s.host, s]));
+    const { dialogHost } = get();
+    const asking = payload.find((s) => s.status === "prompt");
+    set({
+      sessions,
+      dialogHost: asking ? asking.host : dialogHost,
+      submitting: false,
+    });
+    if (dialogHost && sessions[dialogHost]?.status === "connected") {
+      set({ dialogHost: null });
+    }
+  };
+
+  const pump = () => {
+    if (webPoll) clearTimeout(webPoll);
+    webPoll = null;
+    void sshState()
+      .then(({ sessions }) => {
+        apply(sessions);
+        const busy =
+          get().dialogHost !== null ||
+          Object.values(get().sessions).some((s) => s.status === "connecting" || s.status === "prompt");
+        if (busy) webPoll = setTimeout(pump, 1000);
+      })
+      .catch(() => undefined);
+  };
+
+  return {
   sessions: {},
   sharingSupported: null,
   dialogHost: null,
@@ -51,6 +84,18 @@ export const useSshStore = create<SshState>((set, get) => ({
   init: async () => {
     if (started) return;
     started = true;
+    if (isGatewayWeb) {
+      // The shared connection lives on the desktop host; the gateway relays
+      // its state to the owner. A named account (403) reads as unsupported.
+      try {
+        const { sessions, sharing } = await sshState();
+        set({ sharingSupported: sharing });
+        apply(sessions);
+      } catch {
+        set({ sharingSupported: false });
+      }
+      return;
+    }
     if (!isTauri) {
       // The web client has no ssh of its own: the shared connection lives on the
       // desktop host, and its sign-in happens there.
@@ -61,29 +106,14 @@ export const useSshStore = create<SshState>((set, get) => ({
     const list = await sshSessions();
     set({ sessions: Object.fromEntries(list.map((s) => [s.host, s])) });
     const { listen } = await import("@tauri-apps/api/event");
-    await listen<SshSession[]>("ssh:state", ({ payload }) => {
-      const sessions = Object.fromEntries(payload.map((s) => [s.host, s]));
-      const { dialogHost } = get();
-      // A question nobody can see blocks the work that triggered it — so a
-      // pending prompt opens the dialog even if the user closed it, or if the
-      // connection was started by the agent rather than by hand.
-      const asking = payload.find((s) => s.status === "prompt");
-      set({
-        sessions,
-        dialogHost: asking ? asking.host : dialogHost,
-        submitting: false,
-      });
-      // Signed in: the card takes over from here.
-      if (dialogHost && sessions[dialogHost]?.status === "connected") {
-        set({ dialogHost: null });
-      }
-    });
+    await listen<SshSession[]>("ssh:state", ({ payload }) => apply(payload));
   },
 
   connect: async (host) => {
     set({ dialogHost: host });
     try {
       await sshConnect(host);
+      if (isGatewayWeb) pump();
     } catch (e) {
       set((s) => ({
         sessions: {
@@ -106,6 +136,7 @@ export const useSshStore = create<SshState>((set, get) => ({
     set({ submitting: true });
     try {
       await sshAnswer(host, secret);
+      if (isGatewayWeb) pump();
     } catch (e) {
       set((s) => ({
         submitting: false,
@@ -139,7 +170,8 @@ export const useSshStore = create<SshState>((set, get) => ({
       return { sessions };
     });
   },
-}));
+  };
+});
 
 /** Whether a host's shared connection is live right now. */
 export function isSignedIn(sessions: Record<string, SshSession>, host: string): boolean {

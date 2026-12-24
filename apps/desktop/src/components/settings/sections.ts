@@ -39,7 +39,9 @@ export const SETTINGS_SECTIONS = [
   // Driving the apps on THIS machine: native permission state and a
   // helper window, neither of which the gateway can reach.
   { key: "computer", icon: IconBrowseOutlineRegular, desktopOnly: true },
-  { key: "compute", icon: IconGaugeOutlineRegular, desktopOnly: true },
+  // Compute relays to the desktop host over /v1/compute (owner only); the
+  // interactive SSH sign-in travels the same way, so nothing here needs Tauri.
+  { key: "compute", icon: IconGaugeOutlineRegular, desktopOnly: true, webOwner: true },
   { key: "remote", icon: IconLinkOutlineRegular, desktopOnly: true, webOwner: true },
   { key: "privacy", icon: IconShieldOutlineRegular },
 ] as const satisfies ReadonlyArray<{

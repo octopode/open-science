@@ -427,6 +427,55 @@ pub trait Acp: Send + Sync {
     fn account_remove(&self, kind: &str, id: &str) -> Result<(), String>;
 }
 
+/// Host operations only the desktop shell can perform: the system `ssh` run
+/// with the user's own keys and config, and local state the sidecar does not
+/// own. The DTOs cross as JSON so this crate stays decoupled from the shell's
+/// types; every host/job-id value is validated by the HOST's own gates
+/// (`is_safe_host`, `is_safe_job_id`) — the enforcing layer stays where the
+/// desktop's enforcement lives, and these routes add no second copy to drift.
+/// Absent (`osd server`, tests) → the routes answer 409 "the desktop app is
+/// not attached" (the NO_WINDOW precedent).
+pub trait HostOps: Send + Sync {
+    /// Saved remote machines (compute.json): host, label, cached caps.
+    fn compute_machines(&self) -> Result<serde_json::Value, String>;
+    /// Add or relabel a saved machine.
+    fn compute_add(&self, host: &str, label: Option<&str>) -> Result<(), String>;
+    /// Forget a saved machine.
+    fn compute_remove(&self, host: &str) -> Result<(), String>;
+    /// One SSH round-trip: reachability, cores/memory/disk/GPUs/Slurm.
+    fn compute_probe(&self, host: &str) -> Result<serde_json::Value, String>;
+    /// The user's Slurm queue on the host.
+    fn compute_jobs(&self, host: &str) -> Result<serde_json::Value, String>;
+    /// `scancel` one job on the host.
+    fn compute_cancel(&self, host: &str, job: &str) -> Result<(), String>;
+    /// Host aliases from the user's ssh config (picker candidates).
+    fn ssh_hosts(&self) -> Result<Vec<String>, String>;
+    /// Local Modal CLI presence/auth — detection only, no network.
+    fn modal_status(&self) -> Result<serde_json::Value, String>;
+
+    // ---- interactive SSH sign-in (password / one-time code), relayed ----
+    //
+    // The desktop's own flow (#73): a shared master connection under a PTY,
+    // the host's prompt shown to the user, their answer written to the PTY —
+    // never argv, never stored. Sessions are global per-host state the
+    // desktop window shares; the web client POLLS the snapshot rather than
+    // listening, so either side may answer a prompt (and the desktop may show
+    // the same dialog — that is one sign-in seen twice, not two sign-ins).
+
+    /// `{"sessions": [...], "sharing": bool}` — every session's snapshot
+    /// (host, status connecting|prompt|connected|failed, the pending prompt
+    /// text, notices, errors — no secrets), and whether this platform can
+    /// share one authenticated connection at all (false on Windows).
+    fn ssh_state(&self) -> Result<serde_json::Value, String>;
+    /// Start (or restart) the shared connection to `host`.
+    fn ssh_connect(&self, host: &str) -> Result<(), String>;
+    /// One line answering the current prompt. The value goes to the PTY and
+    /// nowhere else — the gateway neither logs nor audits it.
+    fn ssh_answer(&self, host: &str, secret: &str) -> Result<(), String>;
+    /// Close the shared connection to `host`.
+    fn ssh_disconnect(&self, host: &str) -> Result<(), String>;
+}
+
 /// A build with no web client bundled. Serving still works — `/v1` is a
 /// complete API on its own — but `/` says so instead of returning nothing.
 pub struct NoAssets;
@@ -442,6 +491,7 @@ pub struct GatewayState {
     assets: Arc<dyn Assets>,
     terminals: Option<Arc<dyn Terminals>>,
     acp: Option<Arc<dyn Acp>>,
+    host_ops: Option<Arc<dyn HostOps>>,
     /// Called with a layout a token client wrote, so the desktop window shows
     /// it at once (the window and token clients share one set of Screens).
     on_desktop_layout: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -467,6 +517,7 @@ impl GatewayState {
             assets,
             terminals: None,
             acp: None,
+            host_ops: None,
             on_desktop_layout: None,
             on_show_screen: None,
             on_sessions_changed,
@@ -503,6 +554,12 @@ impl GatewayState {
         self.acp = Some(acp);
         self
     }
+
+    /// Let the owner drive host-side operations (remote compute) from the web.
+    pub fn with_host_ops(mut self, host_ops: Arc<dyn HostOps>) -> Self {
+        self.host_ops = Some(host_ops);
+        self
+    }
 }
 
 impl Default for GatewayState {
@@ -518,6 +575,7 @@ struct Ctx {
     assets: Arc<dyn Assets>,
     terminals: Option<Arc<dyn Terminals>>,
     acp: Option<Arc<dyn Acp>>,
+    host_ops: Option<Arc<dyn HostOps>>,
     on_desktop_layout: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     on_show_screen: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     on_sessions_changed: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -648,6 +706,7 @@ pub fn start_at(
         assets: state.assets.clone(),
         terminals: state.terminals.clone(),
         acp: state.acp.clone(),
+        host_ops: state.host_ops.clone(),
         on_desktop_layout: state.on_desktop_layout.clone(),
         on_show_screen: state.on_show_screen.clone(),
         on_sessions_changed: state.on_sessions_changed.clone(),
@@ -982,6 +1041,17 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
             ("POST", ["connectors", _, "oauth"]) => call("connector.oauth_start", id(1), None),
             ("POST", ["connectors", _, "oauth", "callback"]) => call("connector.oauth_callback", id(1), None),
             ("DELETE", ["connectors", _, "oauth"]) => call("connector.oauth_forget", id(1), None),
+            // Compute: every route that opens or changes something, host-only.
+            // The ssh answer is a credential in flight — its happening is
+            // recorded, its value never.
+            ("POST", ["compute", "machines"]) => call("compute.machine_add", field("host"), None),
+            ("DELETE", ["compute", "machines", _]) => call("compute.machine_remove", id(2), None),
+            ("POST", ["compute", "probe"]) => call("compute.probe", field("host"), None),
+            ("POST", ["compute", "jobs"]) => call("compute.jobs", field("host"), None),
+            ("POST", ["compute", "cancel"]) => call("compute.cancel", field("host"), field("job")),
+            ("POST", ["compute", "ssh"]) => call("compute.ssh_connect", field("host"), None),
+            ("POST", ["compute", "ssh", "answer"]) => call("compute.ssh_answer", field("host"), None),
+            ("DELETE", ["compute", "ssh", _]) => call("compute.ssh_disconnect", id(2), None),
             ("POST", ["acp", "accounts", "select"]) => call(
                 "acp.account_select",
                 field("kind"),
@@ -2092,6 +2162,22 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["connectors", name, "oauth"]) => connector_oauth_status(stream, ctx, name),
         ("POST", ["connectors", name, "oauth", "callback"]) => connector_oauth_paste(stream, req, ctx, name),
         ("DELETE", ["connectors", name, "oauth"]) => connector_oauth_forget(stream, req, ctx, name),
+        // Remote compute is the desktop owner's for the same reason connectors
+        // are: it drives the user's own ssh keys and machines.
+        (_, ["compute", ..]) if matches!(who, Principal::User { .. }) => {
+            respond_json(stream, 403, &err_json("remote compute is the desktop owner's"))
+        }
+        ("GET", ["compute"]) => compute_read(stream, ctx),
+        ("GET", ["compute", "modal"]) => compute_modal(stream, ctx),
+        ("POST", ["compute", "machines"]) => compute_machine_add(stream, req, ctx),
+        ("DELETE", ["compute", "machines", host]) => compute_machine_remove(stream, req, ctx, host),
+        ("POST", ["compute", "probe"]) => compute_probe(stream, req, ctx),
+        ("POST", ["compute", "jobs"]) => compute_jobs(stream, req, ctx),
+        ("POST", ["compute", "cancel"]) => compute_cancel(stream, req, ctx),
+        ("GET", ["compute", "ssh"]) => compute_ssh_state(stream, ctx),
+        ("POST", ["compute", "ssh"]) => compute_ssh_connect(stream, req, ctx),
+        ("POST", ["compute", "ssh", "answer"]) => compute_ssh_answer(stream, req, ctx),
+        ("DELETE", ["compute", "ssh", host]) => compute_ssh_disconnect(stream, req, ctx, host),
         ("POST", ["screens"]) => screen_new(stream, req, ctx, who),
         ("POST", ["screens", id, "panes"]) => {
             let pane = match pane_of(&serde_json::from_slice(&req.body).unwrap_or_default()) {
@@ -3254,6 +3340,221 @@ fn connector_oauth_forget(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name
         *held = None;
     }
     respond_json(stream, 200, "{\"ok\":true}")
+}
+
+// ---- remote compute, relayed to the owner (HostOps) ----
+//
+// The desktop's Compute section: saved SSH machines, probes, the Slurm queue,
+// and the interactive sign-in for hosts that want a password or one-time code.
+// Local state (the saved list, the ssh-config picker, session snapshots, Modal
+// detection) reads with the token. Anything that OPENS an SSH connection —
+// probe, queue read, cancel, the sign-in — needs the elevation: remote
+// connections require the user's approval (the project's safety default),
+// and from a browser the passphrase is that approval. Hosts and job ids are
+// validated by the HOST's own gates; the gateway adds no second copy to drift.
+
+/// What every `/v1/compute` route answers when no desktop shell is attached
+/// (`osd server`, tests): the operations need the user's ssh and local state.
+const NO_HOST_OPS: &str = "the desktop app is not attached";
+
+fn compute_read(stream: &mut TcpStream, ctx: &Ctx) {
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let machines = match ops.compute_machines() {
+        Ok(m) => m,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    let hosts = ops.ssh_hosts().unwrap_or_default();
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({ "machines": machines, "sshHosts": hosts }).to_string(),
+    )
+}
+
+fn compute_modal(stream: &mut TcpStream, ctx: &Ctx) {
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.modal_status() {
+        Ok(v) => respond_json(stream, 200, &v.to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+/// The body's `host`, sanity-checked for the wire (the host-side gate decides
+/// what a legal host IS; this only refuses what could corrupt a log line).
+fn body_host(req: &Request) -> Result<String, String> {
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let host = body["host"].as_str().unwrap_or_default().trim().to_string();
+    if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
+        return Err("host is required".into());
+    }
+    Ok(host)
+}
+
+fn compute_machine_add(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let label = body["label"].as_str().map(str::trim).filter(|l| !l.is_empty());
+    match ops.compute_add(&host, label) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_machine_remove(stream: &mut TcpStream, req: &Request, ctx: &Ctx, host: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.compute_remove(host) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_probe(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    match ops.compute_probe(&host) {
+        Ok(v) => respond_json(stream, 200, &v.to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_jobs(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    match ops.compute_jobs(&host) {
+        Ok(v) => respond_json(stream, 200, &serde_json::json!({ "jobs": v }).to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_cancel(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let job = body["job"].as_str().unwrap_or_default().trim();
+    if job.is_empty() {
+        return respond_json(stream, 400, &err_json("job is required"));
+    }
+    match ops.compute_cancel(&host, job) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_ssh_state(stream: &mut TcpStream, ctx: &Ctx) {
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.ssh_state() {
+        Ok(v) => respond_json(stream, 200, &v.to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_ssh_connect(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    match ops.ssh_connect(&host) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+/// `POST /v1/compute/ssh/answer {host, secret}` — the user's answer to the
+/// host's password / one-time-code prompt, on its way to the PTY. The secret
+/// exists only in flight: never stored, logged, or audited in value. The route
+/// additionally requires a LOOPBACK peer — the owner reaches the gateway
+/// through a tunnel that ends on this machine, and a credential must never be
+/// typed onto cleartext LAN.
+fn compute_ssh_answer(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+        return respond_json(
+            stream,
+            403,
+            &err_json("sign-in answers only ride a tunnel (loopback), never the LAN"),
+        );
+    }
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let host = match body_host(req) {
+        Ok(h) => h,
+        Err(e) => return respond_json(stream, 400, &err_json(&e)),
+    };
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let secret = body["secret"].as_str().unwrap_or_default();
+    if secret.is_empty() || secret.len() > 512 || secret.chars().any(char::is_control) {
+        return respond_json(stream, 400, &err_json("the answer is one line of at most 512 bytes"));
+    }
+    match ops.ssh_answer(&host, secret) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn compute_ssh_disconnect(stream: &mut TcpStream, req: &Request, ctx: &Ctx, host: &str) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.ssh_disconnect(host) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
 }
 
 fn valid_login_id(id: &str) -> bool {
@@ -5154,6 +5455,161 @@ mod tests {
         stop(&env, &state);
     }
 
+    /// A recording HostOps: answers canned values and remembers what it was
+    /// asked, so the test can assert exactly what crossed the trait.
+    struct FakeHostOps {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl HostOps for FakeHostOps {
+        fn compute_machines(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!([{ "host": "hpc", "label": "cluster", "caps": null }]))
+        }
+        fn compute_add(&self, host: &str, label: Option<&str>) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("add {host} {}", label.unwrap_or("-")));
+            Ok(())
+        }
+        fn compute_remove(&self, host: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("remove {host}"));
+            Ok(())
+        }
+        fn compute_probe(&self, host: &str) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!("probe {host}"));
+            Ok(serde_json::json!({ "reachable": true, "cores": 64 }))
+        }
+        fn compute_jobs(&self, host: &str) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!("jobs {host}"));
+            Ok(serde_json::json!([{ "id": "12_3", "state": "RUNNING" }]))
+        }
+        fn compute_cancel(&self, host: &str, job: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("cancel {host} {job}"));
+            Ok(())
+        }
+        fn ssh_hosts(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["login.example.edu".into()])
+        }
+        fn modal_status(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "installed": false }))
+        }
+        fn ssh_state(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "sessions": [{ "host": "hpc", "status": "prompt", "prompt": "Password:" }],
+                "sharing": true,
+            }))
+        }
+        fn ssh_connect(&self, host: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("connect {host}"));
+            Ok(())
+        }
+        fn ssh_answer(&self, host: &str, secret: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("answer {host} {secret}"));
+            Ok(())
+        }
+        fn ssh_disconnect(&self, host: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("disconnect {host}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compute_is_owner_only_elevated_for_ssh_and_never_audits_a_secret() {
+        let (env, dir) = env_with_recorded_port("compute", None);
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        crate::runtime::set_workspace_base(&env, dir.join("base").to_string_lossy().to_string()).unwrap();
+        crate::web_accounts::set_password(&env, "guest", "a long password").unwrap();
+        crate::web_accounts::owner_set(&env, "open sesame now").unwrap();
+        let p = read_persisted(&env);
+
+        // Without a desktop shell attached, every compute route says so.
+        let state = GatewayState::default();
+        let port = start_at(&env, &state, &effective(&p), None).unwrap();
+        let (status, body) = call(port, "GET", "/v1/compute", "");
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("not attached"), "{body}");
+        stop(&env, &state);
+
+        let fake = Arc::new(FakeHostOps { calls: Mutex::default() });
+        let state = GatewayState::default().with_host_ops(fake.clone());
+        let port = start_at(&env, &state, &effective(&p), None).unwrap();
+
+        // A named account sees none of it.
+        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"guest","password":"a long password"}"#);
+        let guest = format!("Bearer {}", serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap());
+        assert_eq!(call_as(port, "GET", "/v1/compute", Some(&guest), "").0, 403);
+        assert_eq!(call_as(port, "POST", "/v1/compute/probe", Some(&guest), r#"{"host":"hpc"}"#).0, 403);
+
+        // Local state reads with the token alone.
+        let (status, body) = call(port, "GET", "/v1/compute", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"hpc\"") && body.contains("login.example.edu"), "{body}");
+        let (status, body) = call(port, "GET", "/v1/compute/ssh", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Password:") && body.contains("\"sharing\":true"), "{body}");
+        let (status, body) = call(port, "GET", "/v1/compute/modal", "");
+        assert_eq!(status, 200, "{body}");
+
+        // Opening a connection needs the elevation (remote connections need
+        // the user's approval), and a 403 names the cure.
+        let (status, body) = call(port, "POST", "/v1/compute/probe", r#"{"host":"hpc"}"#);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("elevate"), "{body}");
+        let (_, lift) = call(port, "POST", "/v1/owner/elevate", r#"{"passphrase":"open sesame now"}"#);
+        let lift = serde_json::from_str::<serde_json::Value>(&lift).unwrap()["token"].as_str().unwrap().to_string();
+        let lifted = format!("x-osd-elevation: {lift}\r\n");
+
+        let (status, body) = call_with(port, "POST", "/v1/compute/probe", &lifted, r#"{"host":"hpc"}"#);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"cores\":64"), "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/compute/machines", &lifted, r#"{"host":"hpc","label":"big"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/compute/jobs", &lifted, r#"{"host":"hpc"}"#);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("12_3"), "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/compute/cancel", &lifted, r#"{"host":"hpc","job":"12_3"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/compute/cancel", &lifted, r#"{"host":"hpc"}"#);
+        assert_eq!(status, 400, "{body}");
+
+        // The sign-in: connect, answer (one clean line only), disconnect.
+        let (status, body) = call_with(port, "POST", "/v1/compute/ssh", &lifted, r#"{"host":"hpc"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) =
+            call_with(port, "POST", "/v1/compute/ssh/answer", &lifted, r#"{"host":"hpc","secret":"hunter2-otp"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) =
+            call_with(port, "POST", "/v1/compute/ssh/answer", &lifted, "{\"host\":\"hpc\",\"secret\":\"two\\nlines\"}");
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = call_with(port, "DELETE", "/v1/compute/ssh/hpc", &lifted, "");
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call_with(port, "DELETE", "/v1/compute/machines/hpc", &lifted, "");
+        assert_eq!(status, 200, "{body}");
+
+        // The host saw exactly what the owner asked, in order.
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "probe hpc",
+                "add hpc big",
+                "jobs hpc",
+                "cancel hpc 12_3",
+                "connect hpc",
+                "answer hpc hunter2-otp",
+                "disconnect hpc",
+                "remove hpc",
+            ]
+        );
+
+        // The audit holds the actions and hosts — never the typed secret.
+        let raw = std::fs::read_to_string(crate::audit::utc_month_file_for_tests(&env)).unwrap();
+        assert!(raw.contains("compute.probe") && raw.contains("compute.ssh_answer"), "{raw}");
+        assert!(raw.contains("compute.machine_add") && raw.contains("compute.machine_remove"), "{raw}");
+        assert!(!raw.contains("hunter2-otp"), "{raw}");
+
+        stop(&env, &state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn owner_elevation_gates_the_web_settings_writes() {
         let (env, dir) = env_with_recorded_port("elevate", None);
@@ -6447,6 +6903,7 @@ mod tests {
             assets: Arc::new(NoAssets),
             terminals: None,
             acp: None,
+            host_ops: None,
             on_desktop_layout: None,
             on_show_screen: None,
             on_sessions_changed: None,

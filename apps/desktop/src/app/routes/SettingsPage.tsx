@@ -2290,6 +2290,7 @@ function SettingsPageContent() {
           </Section>
         )}
 
+        {section === "compute" && isGatewayWeb && !webUser && <OwnerUnlock />}
         {section === "compute" && (
           <>
             <RemoteComputeCard />

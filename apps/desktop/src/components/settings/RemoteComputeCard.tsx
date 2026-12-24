@@ -2,20 +2,23 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronRight, Loader2, LogIn, RefreshCw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
+import { isTauri } from "@/lib/tauri";
 import {
   addComputeMachine,
   computeCancel,
   computeJobs,
   computeMachines,
   computeProbe,
-  isTauri,
   listSshHosts,
   removeComputeMachine,
   type ComputeJob,
   type ComputeProbe,
   type GpuInfo,
   type Machine,
-} from "@/lib/tauri";
+} from "@/lib/compute";
+import { isGatewayWeb } from "@/lib/webMode";
+import { useRuntimeStore } from "@/lib/runtime";
+import { useElevationStore } from "@/lib/webSettings";
 import { isSignedIn, useSshStore } from "@/lib/ssh";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/cn";
@@ -33,6 +36,13 @@ type TFn = TFunction<["settings", "common"]>;
  */
 export function RemoteComputeCard() {
   const { t } = useTranslation(["settings", "common"]);
+  const webUser = useRuntimeStore((s) => s.webUser);
+  // The web client relays everything here to the desktop host (owner only).
+  // Probes and jobs open SSH connections, so they also need the owner unlock:
+  // until it is live they fail with the "unlock first" message, and a fresh
+  // unlock re-probes (the subscription below re-runs the load effect).
+  const available = isTauri || (isGatewayWeb && !webUser);
+  const unlockGen = useElevationStore((st) => st.until);
   const [hosts, setHosts] = useState<string[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [draft, setDraft] = useState("");
@@ -96,10 +106,10 @@ export function RemoteComputeCard() {
   }, [probe]);
 
   useEffect(() => {
-    if (!isTauri) return;
+    if (!available) return;
     void listSshHosts().then(setHosts).catch(() => undefined);
     void loadMachines();
-  }, [loadMachines]);
+  }, [available, loadMachines, unlockGen]);
 
   useEffect(() => {
     for (const host of connectedHosts ? connectedHosts.split(",") : []) {
@@ -154,7 +164,7 @@ export function RemoteComputeCard() {
 
   return (
     <Section title={t("remoteCompute.title")} hint={t("remoteCompute.subtitle")} flush>
-        {!isTauri ? (
+        {!available ? (
           <p className="px-4 py-3 text-[13px] text-muted">{t("remoteCompute.unavailable")}</p>
         ) : (
           <>
