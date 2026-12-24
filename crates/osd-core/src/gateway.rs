@@ -494,6 +494,20 @@ pub trait HostOps: Send + Sync {
     /// write its MCP entry — all host-side, so JUPYTER_TOKEN never crosses
     /// the wire. Runs in the background.
     fn provision_jupyter(&self) -> Result<(), String>;
+    /// Pre-download the private browser (task "browser" in `setup_state`),
+    /// in the background.
+    fn provision_browser(&self) -> Result<(), String>;
+
+    // ---- browser control (one MCP entry built from host-resolved paths) ----
+
+    /// Everything the Browser section needs that only the host knows: the
+    /// sidecar paths the MCP entry is built from, the detected Chrome, its
+    /// profiles, the effective proxy, and the live entry's settings (the web
+    /// client's config reads are masked, so the form state comes from here).
+    fn browser_state(&self) -> Result<serde_json::Value, String>;
+    /// Close every browser session this app owns (before a reconfigure or a
+    /// disable — agent-browser treats "no active sessions" as a no-op).
+    fn browser_close(&self) -> Result<(), String>;
 }
 
 /// A build with no web client bundled. Serving still works — `/v1` is a
@@ -1075,6 +1089,8 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
             // Provisioning: which package was asked for is the whole story.
             ("POST", ["setup", "science"]) => call("setup.science", field("package"), None),
             ("POST", ["setup", "jupyter"]) => call("setup.jupyter", None, None),
+            ("POST", ["setup", "browser"]) => call("setup.browser", None, None),
+            ("POST", ["browser", "close"]) => call("browser.close", None, None),
             ("POST", ["acp", "accounts", "select"]) => call(
                 "acp.account_select",
                 field("kind"),
@@ -2210,6 +2226,14 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["setup"]) => setup_read(stream, ctx),
         ("POST", ["setup", "science"]) => setup_science(stream, req, ctx),
         ("POST", ["setup", "jupyter"]) => setup_jupyter(stream, req, ctx),
+        ("POST", ["setup", "browser"]) => setup_browser(stream, req, ctx),
+        // Browser control: the entry itself is written through /v1/connectors;
+        // these serve the host-resolved pieces and the daemon's lifecycle.
+        (_, ["browser", ..]) if matches!(who, Principal::User { .. }) => {
+            respond_json(stream, 403, &err_json("browser control is the desktop owner's"))
+        }
+        ("GET", ["browser"]) => browser_read(stream, ctx),
+        ("POST", ["browser", "close"]) => browser_close(stream, req, ctx),
         ("POST", ["screens"]) => screen_new(stream, req, ctx, who),
         ("POST", ["screens", id, "panes"]) => {
             let pane = match pane_of(&serde_json::from_slice(&req.body).unwrap_or_default()) {
@@ -3629,6 +3653,42 @@ fn setup_jupyter(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
     match ops.provision_jupyter() {
         Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
         Err(e) => respond_json(stream, 409, &err_json(&e)),
+    }
+}
+
+fn setup_browser(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.provision_browser() {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 409, &err_json(&e)),
+    }
+}
+
+fn browser_read(stream: &mut TcpStream, ctx: &Ctx) {
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.browser_state() {
+        Ok(v) => respond_json(stream, 200, &v.to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn browser_close(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.browser_close() {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
     }
 }
 
@@ -5599,6 +5659,23 @@ mod tests {
             self.calls.lock().unwrap().push("jupyter".into());
             Ok(())
         }
+        fn provision_browser(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("browser download".into());
+            Ok(())
+        }
+        fn browser_state(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "bins": { "bin": "/sidecars/osd-agent-browser", "proxyBin": "/app/workbench" },
+                "chrome": { "path": "/Applications/Chrome.app", "kind": "chrome" },
+                "profiles": [{ "directory": "Default", "name": "Person 1" }],
+                "proxy": null,
+                "current": null,
+            }))
+        }
+        fn browser_close(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("browser close".into());
+            Ok(())
+        }
     }
 
     #[test]
@@ -5690,6 +5767,19 @@ mod tests {
         let (status, body) = call_with(port, "POST", "/v1/setup/jupyter", &lifted, "{}");
         assert_eq!(status, 200, "{body}");
 
+        // Browser: the state read serves the host-resolved pieces with the
+        // token; closing the daemon and downloading take the elevation.
+        assert_eq!(call_as(port, "GET", "/v1/browser", Some(&guest), "").0, 403);
+        let (status, body) = call(port, "GET", "/v1/browser", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("osd-agent-browser") && body.contains("Person 1"), "{body}");
+        let (status, body) = call(port, "POST", "/v1/browser/close", "");
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/browser/close", &lifted, "{}");
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/setup/browser", &lifted, "{}");
+        assert_eq!(status, 200, "{body}");
+
         // The host saw exactly what the owner asked, in order.
         let calls = fake.calls.lock().unwrap().clone();
         assert_eq!(
@@ -5705,6 +5795,8 @@ mod tests {
                 "remove hpc",
                 "science biomcp-python",
                 "jupyter",
+                "browser close",
+                "browser download",
             ]
         );
 

@@ -107,10 +107,12 @@ describe("a desktop-only settings route reached by URL in the web client", () =>
     useRuntimeStore.setState(initialRuntime, true);
   });
 
-  it("names the section and says where it lives, offering no browser write", async () => {
-    await renderAt("/settings/browser");
+  it("names the section and says where it lives, offering no native control", async () => {
+    // Computer Use drives THIS machine's native permission state — the one
+    // section that stays desktop-only by nature.
+    await renderAt("/settings/computer");
 
-    expect(screen.getByRole("heading", { level: 1, name: "Browser" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Computer Use" })).toBeInTheDocument();
     expect(screen.getByText("This section is available in the desktop app.")).toBeInTheDocument();
   });
 

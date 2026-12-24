@@ -61,7 +61,8 @@ import {
 } from "@/lib/tauri";
 import { signInMcp, useSetupStore } from "@/lib/setup";
 import { deleteConnector, oauthPaste, oauthSettle, oauthStart, putConnector } from "@/lib/webConnectors";
-import { setupState } from "@/lib/webSetup";
+import { setupState, settleSetup } from "@/lib/webSetup";
+import { browserClose, browserState, provisionBrowser } from "@/lib/webBrowser";
 import { elevationLive, needsElevation, useElevationStore } from "@/lib/webSettings";
 import { isGatewayWeb } from "@/lib/webMode";
 import { customProviderId } from "@/lib/customProviderId";
@@ -411,14 +412,42 @@ function SettingsPageContent() {
   // Detect Chrome + profiles once connected, and re-detect after a provisioning
   // run (a Chrome download can appear between renders).
   useEffect(() => {
-    if (!isTauri || !connected) return;
+    if (!connected) return;
+    if (isGatewayWeb) {
+      // One host read serves detection AND the form state: the entry-mirror
+      // effect below cannot work here, because the web client's config reads
+      // are structurally masked.
+      if (webUser) return;
+      void browserState()
+        .then((st) => {
+          setBrowserProfiles(st.profiles);
+          setChrome(st.chrome);
+          if (!st.chrome) setBrowserProfile((p) => (p === PRIVATE_BROWSER ? p : PRIVATE_BROWSER));
+          const c = st.current;
+          if (!c) return;
+          setBrowserProfile(c.hasExecutablePath ? c.profile : PRIVATE_BROWSER);
+          setBrowserHeaded(c.headed);
+          setBrowserDomains(
+            c.domains
+              .split(",")
+              .map((d) => d.trim())
+              .filter(Boolean)
+              .join("\n"),
+          );
+          setBrowserTools(c.tools || "core");
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (!isTauri) return;
     void agentBrowserProfiles().then(setBrowserProfiles);
     void detectChrome().then((c) => {
       setChrome(c);
       // With no system Chrome, the only workable choice is the private browser.
       if (!c) setBrowserProfile((p) => (p === PRIVATE_BROWSER ? p : PRIVATE_BROWSER));
     });
-  }, [connected, setupGeneration]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, setupGeneration, webUser]);
 
   // The registered MCP entry is the source of truth for browser settings.
   const browserServer = mcpServers.find((s) => s.name === BROWSER_MCP_ID) ?? null;
@@ -427,6 +456,7 @@ function SettingsPageContent() {
   // When enabled, mirror the live config into the form so the page shows the
   // current settings and edits start from them (not stale defaults).
   useEffect(() => {
+    if (isGatewayWeb) return; // masked env — the web form mirrors via browserState()
     const cfg = browserServer?.config;
     if (!cfg || cfg.type !== "local") return;
     const env = cfg.environment ?? {};
@@ -896,8 +926,13 @@ function SettingsPageContent() {
 
   const disableBrowser = () =>
     run(t("toast.couldNotRemoveMcp"), async () => {
-      await closeAgentBrowser();
-      await removeConfigEntry("mcp", BROWSER_MCP_ID);
+      if (isGatewayWeb) {
+        await browserClose();
+        await deleteConnector(BROWSER_MCP_ID);
+      } else {
+        await closeAgentBrowser();
+        await removeConfigEntry("mcp", BROWSER_MCP_ID);
+      }
       await useRuntimeStore.getState().connectRetry();
       toast.success(t("toast.mcpRemoved", { name: t("browser.label") }));
     });
@@ -906,8 +941,14 @@ function SettingsPageContent() {
   // would otherwise fetch one silently on first use). Streams via setup-progress.
   const downloadBrowser = () =>
     run(t("browser.couldNotDownload"), async () => {
-      await setupBrowserChrome();
-      setChrome(await detectChrome());
+      if (isGatewayWeb) {
+        await provisionBrowser();
+        await settleSetup("browser", (line) => useSetupStore.setState({ line }));
+        setChrome((await browserState()).chrome);
+      } else {
+        await setupBrowserChrome();
+        setChrome(await detectChrome());
+      }
       toast.success(t("browser.downloaded"));
     });
 
@@ -1947,6 +1988,7 @@ function SettingsPageContent() {
         )}
 
         {/* ---- Browser control (agent-browser) — its own page, reconfigurable ---- */}
+        {section === "browser" && isGatewayWeb && !webUser && <OwnerUnlock />}
         {section === "browser" && (
         <Section title={t("browser.title")} hint={t("browser.hint")} flush>
           {!connected ? (
@@ -2001,7 +2043,7 @@ function SettingsPageContent() {
                     <button
                       className={btnGhost("gap-1.5")}
                       onClick={() => void downloadBrowser()}
-                      disabled={browserBusy || busy}
+                      disabled={browserBusy || busy || connectorsLocked}
                     >
                       <Download size={13} /> {t("browser.download")}
                     </button>
@@ -2035,17 +2077,20 @@ function SettingsPageContent() {
                 />
               </Row>
 
-              {/* Show the window */}
-              <Row
-                title={t("browser.showWindow")}
-                control={
-                  <Switch
-                    checked={browserHeaded}
-                    onChange={setBrowserHeaded}
-                    label={t("browser.showWindow")}
-                  />
-                }
-              />
+              {/* Show the window — a window opens on the DESKTOP's screen,
+                  which helps nobody sitting at a remote browser. */}
+              {!isGatewayWeb && (
+                <Row
+                  title={t("browser.showWindow")}
+                  control={
+                    <Switch
+                      checked={browserHeaded}
+                      onChange={setBrowserHeaded}
+                      label={t("browser.showWindow")}
+                    />
+                  }
+                />
+              )}
 
               {/* Status + actions */}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
@@ -2074,7 +2119,7 @@ function SettingsPageContent() {
                   <button
                     className={btnGhost("hover:text-error")}
                     onClick={() => void disableBrowser()}
-                    disabled={busy || browserBusy}
+                    disabled={busy || browserBusy || connectorsLocked}
                   >
                     {t("browser.disable")}
                   </button>
@@ -2082,7 +2127,7 @@ function SettingsPageContent() {
                 <button
                   className={btnAccent()}
                   onClick={enableBrowserControl}
-                  disabled={browserBusy || busy}
+                  disabled={browserBusy || busy || connectorsLocked}
                 >
                   {browserBusy ? (
                     <>

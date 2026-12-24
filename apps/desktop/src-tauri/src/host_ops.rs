@@ -174,6 +174,72 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
         });
         Ok(())
     }
+
+    fn provision_browser(&self) -> Result<(), String> {
+        listen_once(&self.0);
+        begin("browser")?;
+        let app = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let r = crate::browser::setup_browser_chrome(app).await;
+            finish("browser", r.err());
+        });
+        Ok(())
+    }
+
+    fn browser_state(&self) -> Result<serde_json::Value, String> {
+        let app = &self.0;
+        let bin = crate::browser::agent_browser_bin(app.clone())?;
+        let proxy_bin = crate::browser::browser_mcp_bin()?;
+        let chrome = crate::browser::detect_chrome();
+        let profiles =
+            tauri::async_runtime::block_on(crate::browser::agent_browser_profiles(app.clone()))
+                .unwrap_or_default();
+        let proxy = crate::runtime::get_proxy_setting(app.clone())
+            .ok()
+            .and_then(|p| p["effective"].as_str().map(str::to_string));
+        // The live entry's settings, parsed HERE: the web client's config
+        // reads are structurally masked, so this is where its form state
+        // comes from. Nothing in the entry is a secret — paths and flags.
+        let current = osd_core::runtime::read_opencode_config(&crate::env_of(app))
+            .ok()
+            .and_then(|cfg| browser_entry_state(&cfg["mcp"]["open-science-browser"]));
+        Ok(serde_json::json!({
+            "bins": { "bin": bin, "proxyBin": proxy_bin },
+            "chrome": json(chrome)?,
+            "profiles": json(profiles)?,
+            "proxy": proxy,
+            "current": current,
+        }))
+    }
+
+    fn browser_close(&self) -> Result<(), String> {
+        tauri::async_runtime::block_on(crate::browser::close_agent_browser(self.0.clone()))
+    }
+}
+
+/// `{hasExecutablePath, profile, headed, domains, tools}` from the live
+/// browser MCP entry, or None while none is registered. Mirrors what the
+/// Settings form derives from the entry's environment on the desktop.
+fn browser_entry_state(entry: &serde_json::Value) -> Option<serde_json::Value> {
+    if !entry.is_object() {
+        return None;
+    }
+    let env = &entry["environment"];
+    let command: Vec<&str> =
+        entry["command"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    let tools = command
+        .iter()
+        .position(|a| *a == "--tools")
+        .and_then(|i| command.get(i + 1))
+        .copied()
+        .unwrap_or("core");
+    Some(serde_json::json!({
+        "hasExecutablePath": env["AGENT_BROWSER_EXECUTABLE_PATH"].as_str().is_some(),
+        "profile": env["AGENT_BROWSER_PROFILE"].as_str().unwrap_or(""),
+        "headed": env["AGENT_BROWSER_HEADED"].as_str() == Some("true"),
+        "domains": env["AGENT_BROWSER_ALLOWED_DOMAINS"].as_str().unwrap_or(""),
+        "tools": tools,
+    }))
 }
 
 /// The desktop's whole "enable Jupyter" flow (setup → start → register), run

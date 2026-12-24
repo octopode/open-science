@@ -22,8 +22,9 @@ import {
 } from "./tauri";
 import { SCIENCE_CONNECTORS, connectorConfig } from "./scienceConnectors";
 import { isGatewayWeb } from "./webMode";
-import { putConnector } from "./webConnectors";
+import { deleteConnector, putConnector } from "./webConnectors";
 import { provisionJupyter, provisionScience, settleSetup } from "./webSetup";
+import { browserClose, browserState } from "./webBrowser";
 import { BROWSER_MCP_ID, buildBrowserMcpConfig } from "./browser";
 import { toast } from "./toast";
 
@@ -184,13 +185,16 @@ export const useSetupStore = create<SetupState>((set, get) => ({
     try {
       // Resolve the sidecars, browser executable, and network proxy here so the
       // UI stays thin. The managed browser is a separate process even when it
-      // starts from a copy of a selected Chrome login.
-      const bin = await agentBrowserBin();
-      const proxyBin = await browserMcpBin();
+      // starts from a copy of a selected Chrome login. The gateway web client
+      // gets the same pieces in one host read — the entry is still built HERE,
+      // so there is exactly one place that knows its shape.
+      const web = isGatewayWeb ? await browserState() : null;
+      const bin = web ? web.bins.bin : await agentBrowserBin();
+      const proxyBin = web ? web.bins.proxyBin : await browserMcpBin();
       // Only bind the system Chrome when the user chose it; the private-browser
       // mode leaves executablePath unset so agent-browser uses its own download.
-      const chrome = opts.useSystemChrome === false ? null : await detectChrome();
-      const proxy = (await getProxySetting())?.effective ?? null;
+      const chrome = opts.useSystemChrome === false ? null : web ? web.chrome : await detectChrome();
+      const proxy = web ? web.proxy : ((await getProxySetting())?.effective ?? null);
       const config = buildBrowserMcpConfig({
         proxyBin,
         bin,
@@ -203,7 +207,8 @@ export const useSetupStore = create<SetupState>((set, get) => ({
       });
       // Reconfiguration owns the whole browser lifecycle. Close any current
       // namespaced daemon before replacing the MCP process and its environment.
-      await closeAgentBrowser();
+      if (isGatewayWeb) await browserClose();
+      else await closeAgentBrowser();
       // addMcpServer PATCHes the config, and OpenCode deep-merges the nested
       // `environment` map — so a reconfigure that DROPS a setting can't take
       // effect on a plain re-add: turning "Show the browser window" off (or
@@ -213,11 +218,14 @@ export const useSetupStore = create<SetupState>((set, get) => ({
       // removeConfigEntry rewrites the file and restarts the sidecar, so wait
       // for it to come back before re-adding; the first enable has no entry to
       // remove (it rejects) — skip the wait and go straight to the add.
-      const hadEntry = await removeConfigEntry("mcp", BROWSER_MCP_ID)
+      const hadEntry = await (isGatewayWeb
+        ? deleteConnector(BROWSER_MCP_ID)
+        : removeConfigEntry("mcp", BROWSER_MCP_ID))
         .then(() => true)
         .catch(() => false);
       if (hadEntry) await useRuntimeStore.getState().connectRetry();
-      await getClient()!.addMcpServer(BROWSER_MCP_ID, config);
+      if (isGatewayWeb) await putConnector(BROWSER_MCP_ID, config);
+      else await getClient()!.addMcpServer(BROWSER_MCP_ID, config);
       toast.success("Browser control enabled — the agent can now drive Chrome from chat.");
       await useRuntimeStore.getState().loadCatalog();
     } catch (e) {

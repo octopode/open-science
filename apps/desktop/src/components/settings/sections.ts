@@ -35,7 +35,9 @@ export const SETTINGS_SECTIONS = [
   // a remote server's OAuth completes by paste. Provisioned local connectors
   // and Jupyter still need the desktop shell and stay hidden on the web.
   { key: "connectors", icon: IconCordisPluginOutlineRegular, desktopOnly: true, webOwner: true },
-  { key: "browser", icon: IconGlobeOutlineRegular, desktopOnly: true },
+  // Browser control's entry is a connector write; the host-only pieces
+  // (sidecar paths, Chrome detection, the daemon) relay over /v1/browser.
+  { key: "browser", icon: IconGlobeOutlineRegular, desktopOnly: true, webOwner: true },
   // Driving the apps on THIS machine: native permission state and a
   // helper window, neither of which the gateway can reach.
   { key: "computer", icon: IconBrowseOutlineRegular, desktopOnly: true },
