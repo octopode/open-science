@@ -76,7 +76,7 @@ pub async fn setup_science_mcp(app: AppHandle, package: String) -> Result<String
 
 /// A PyPI package name (letters/digits/._-), optionally pinned with `==<version>`.
 /// Rejects anything that could smuggle extra pip args or shell metacharacters.
-fn is_safe_package(pkg: &str) -> bool {
+pub(crate) fn is_safe_package(pkg: &str) -> bool {
     let core = pkg.split_once("==").map(|(n, _)| n).unwrap_or(pkg);
     !core.is_empty()
         && !core.starts_with('-')

@@ -474,6 +474,26 @@ pub trait HostOps: Send + Sync {
     fn ssh_answer(&self, host: &str, secret: &str) -> Result<(), String>;
     /// Close the shared connection to `host`.
     fn ssh_disconnect(&self, host: &str) -> Result<(), String>;
+
+    // ---- provisioning (uv installs into the app's isolated envs) ----
+    //
+    // A provisioning run downloads hundreds of megabytes and outlives any
+    // request, so these start the run and return; the client POLLS
+    // `setup_state` for the latest output line and the outcome. One run per
+    // task at a time — the host refuses a second (two uv runs into one env
+    // race each other).
+
+    /// `{"tasks": {<task>: {running, line, error}}, "sciencePython": path|null,
+    /// "jupyter": {installed, running}}` — never the kernel token: the token
+    /// stays on the host (provision_jupyter writes the MCP entry itself).
+    fn setup_state(&self) -> Result<serde_json::Value, String>;
+    /// Install one curated science-MCP package (host-validated name) into the
+    /// shared isolated env, in the background.
+    fn provision_science(&self, package: &str) -> Result<(), String>;
+    /// Provision the isolated Jupyter env, start the managed server, and
+    /// write its MCP entry — all host-side, so JUPYTER_TOKEN never crosses
+    /// the wire. Runs in the background.
+    fn provision_jupyter(&self) -> Result<(), String>;
 }
 
 /// A build with no web client bundled. Serving still works — `/v1` is a
@@ -1052,6 +1072,9 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
             ("POST", ["compute", "ssh"]) => call("compute.ssh_connect", field("host"), None),
             ("POST", ["compute", "ssh", "answer"]) => call("compute.ssh_answer", field("host"), None),
             ("DELETE", ["compute", "ssh", _]) => call("compute.ssh_disconnect", id(2), None),
+            // Provisioning: which package was asked for is the whole story.
+            ("POST", ["setup", "science"]) => call("setup.science", field("package"), None),
+            ("POST", ["setup", "jupyter"]) => call("setup.jupyter", None, None),
             ("POST", ["acp", "accounts", "select"]) => call(
                 "acp.account_select",
                 field("kind"),
@@ -2178,6 +2201,15 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("POST", ["compute", "ssh"]) => compute_ssh_connect(stream, req, ctx),
         ("POST", ["compute", "ssh", "answer"]) => compute_ssh_answer(stream, req, ctx),
         ("DELETE", ["compute", "ssh", host]) => compute_ssh_disconnect(stream, req, ctx, host),
+        // Provisioning installs dependencies, so starting one needs the owner
+        // elevation (the project's approval default); progress reads with the
+        // token. Owner-only like connectors and compute.
+        (_, ["setup", ..]) if matches!(who, Principal::User { .. }) => {
+            respond_json(stream, 403, &err_json("provisioning is the desktop owner's"))
+        }
+        ("GET", ["setup"]) => setup_read(stream, ctx),
+        ("POST", ["setup", "science"]) => setup_science(stream, req, ctx),
+        ("POST", ["setup", "jupyter"]) => setup_jupyter(stream, req, ctx),
         ("POST", ["screens"]) => screen_new(stream, req, ctx, who),
         ("POST", ["screens", id, "panes"]) => {
             let pane = match pane_of(&serde_json::from_slice(&req.body).unwrap_or_default()) {
@@ -3554,6 +3586,49 @@ fn compute_ssh_disconnect(stream: &mut TcpStream, req: &Request, ctx: &Ctx, host
     match ops.ssh_disconnect(host) {
         Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
         Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+// ---- provisioning, relayed to the owner (HostOps) ----
+
+fn setup_read(stream: &mut TcpStream, ctx: &Ctx) {
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.setup_state() {
+        Ok(v) => respond_json(stream, 200, &v.to_string()),
+        Err(e) => respond_json(stream, 400, &err_json(&e)),
+    }
+}
+
+fn setup_science(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let package = body["package"].as_str().unwrap_or_default().trim();
+    if package.is_empty() || package.len() > 128 || package.chars().any(char::is_control) {
+        return respond_json(stream, 400, &err_json("package is required"));
+    }
+    match ops.provision_science(package) {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 409, &err_json(&e)),
+    }
+}
+
+fn setup_jupyter(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
+    if !elevated(req, ctx) {
+        return respond_json(stream, 403, NEEDS_ELEVATION);
+    }
+    let Some(ops) = &ctx.host_ops else {
+        return respond_json(stream, 409, &err_json(NO_HOST_OPS));
+    };
+    match ops.provision_jupyter() {
+        Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+        Err(e) => respond_json(stream, 409, &err_json(&e)),
     }
 }
 
@@ -5509,6 +5584,21 @@ mod tests {
             self.calls.lock().unwrap().push(format!("disconnect {host}"));
             Ok(())
         }
+        fn setup_state(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "tasks": { "science": { "running": true, "line": "Downloading…", "error": null } },
+                "sciencePython": "/managed/python",
+                "jupyter": { "installed": false, "running": false },
+            }))
+        }
+        fn provision_science(&self, package: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("science {package}"));
+            Ok(())
+        }
+        fn provision_jupyter(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("jupyter".into());
+            Ok(())
+        }
     }
 
     #[test]
@@ -5584,6 +5674,22 @@ mod tests {
         let (status, body) = call_with(port, "DELETE", "/v1/compute/machines/hpc", &lifted, "");
         assert_eq!(status, 200, "{body}");
 
+        // Provisioning: progress reads with the token (no kernel token in the
+        // DTO), starting needs the elevation, and the package crosses as-is
+        // for the host's own gate to judge.
+        let (status, body) = call(port, "GET", "/v1/setup", "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Downloading…") && body.contains("sciencePython"), "{body}");
+        assert_eq!(call_as(port, "GET", "/v1/setup", Some(&guest), "").0, 403);
+        let (status, body) = call(port, "POST", "/v1/setup/science", r#"{"package":"biomcp-python"}"#);
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/setup/science", &lifted, r#"{"package":"biomcp-python"}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/setup/science", &lifted, r#"{"package":""}"#);
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = call_with(port, "POST", "/v1/setup/jupyter", &lifted, "{}");
+        assert_eq!(status, 200, "{body}");
+
         // The host saw exactly what the owner asked, in order.
         let calls = fake.calls.lock().unwrap().clone();
         assert_eq!(
@@ -5597,6 +5703,8 @@ mod tests {
                 "answer hpc hunter2-otp",
                 "disconnect hpc",
                 "remove hpc",
+                "science biomcp-python",
+                "jupyter",
             ]
         );
 
@@ -5604,6 +5712,7 @@ mod tests {
         let raw = std::fs::read_to_string(crate::audit::utc_month_file_for_tests(&env)).unwrap();
         assert!(raw.contains("compute.probe") && raw.contains("compute.ssh_answer"), "{raw}");
         assert!(raw.contains("compute.machine_add") && raw.contains("compute.machine_remove"), "{raw}");
+        assert!(raw.contains("setup.science") && raw.contains("biomcp-python"), "{raw}");
         assert!(!raw.contains("hunter2-otp"), "{raw}");
 
         stop(&env, &state);

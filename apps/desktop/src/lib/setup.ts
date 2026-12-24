@@ -21,6 +21,9 @@ import {
   openExternal,
 } from "./tauri";
 import { SCIENCE_CONNECTORS, connectorConfig } from "./scienceConnectors";
+import { isGatewayWeb } from "./webMode";
+import { putConnector } from "./webConnectors";
+import { provisionJupyter, provisionScience, settleSetup } from "./webSetup";
 import { BROWSER_MCP_ID, buildBrowserMcpConfig } from "./browser";
 import { toast } from "./toast";
 
@@ -100,15 +103,23 @@ export const useSetupStore = create<SetupState>((set, get) => ({
     set({ jupyterBusy: true, line: null });
     try {
       toast.success("Setting up Jupyter — first run downloads a few hundred MB, please wait…");
-      await setupJupyter();
-      const s = await startJupyter();
-      if (!s.url || !s.token || !s.mcp_command) throw new Error("setup finished incomplete");
-      await getClient()!.addMcpServer("jupyter", {
-        type: "local",
-        command: [s.mcp_command],
-        enabled: true,
-        environment: { JUPYTER_URL: s.url, JUPYTER_TOKEN: s.token, ALLOW_IMG_OUTPUT: "true" },
-      });
+      if (isGatewayWeb) {
+        // The host runs the whole flow (setup → start → register) and writes
+        // the MCP entry itself, so the kernel token never crosses the wire;
+        // this side only relays the live output lines.
+        await provisionJupyter();
+        await settleSetup("jupyter", (line) => set({ line }));
+      } else {
+        await setupJupyter();
+        const s = await startJupyter();
+        if (!s.url || !s.token || !s.mcp_command) throw new Error("setup finished incomplete");
+        await getClient()!.addMcpServer("jupyter", {
+          type: "local",
+          command: [s.mcp_command],
+          enabled: true,
+          environment: { JUPYTER_URL: s.url, JUPYTER_TOKEN: s.token, ALLOW_IMG_OUTPUT: "true" },
+        });
+      }
       toast.success("Jupyter MCP enabled — the agent can now drive notebooks.");
       await useRuntimeStore.getState().loadCatalog();
     } catch (e) {
@@ -145,6 +156,14 @@ export const useSetupStore = create<SetupState>((set, get) => ({
           await removeConfigEntry("mcp", c.id).catch(() => false);
           throw e;
         }
+      } else if (isGatewayWeb) {
+        // Same install, run by the host; the entry is then written with the
+        // managed interpreter the finished run reports, exactly as below.
+        toast.success(`Setting up ${c.label} — first run downloads a managed Python, please wait…`);
+        await provisionScience(c.pkg);
+        const { sciencePython } = await settleSetup("science", (line) => set({ line }));
+        if (!sciencePython) throw new Error("setup finished incomplete");
+        await putConnector(c.id, connectorConfig(c, sciencePython, apiKey));
       } else {
         toast.success(`Setting up ${c.label} — first run downloads a managed Python, please wait…`);
         const python = await setupScienceMcp(c.pkg);

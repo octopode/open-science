@@ -8,10 +8,70 @@
 // The async commands are waited on with `block_on`: gateway handlers run on
 // their own plain threads (one per connection), never inside the async
 // runtime, and the longest wait is one ssh round-trip (ConnectTimeout=8).
-use tauri::AppHandle;
+use std::collections::HashMap;
+use std::sync::{Mutex, Once, OnceLock};
+
+use tauri::{AppHandle, Listener, Manager};
 
 fn json<T: serde::Serialize>(v: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+// ---- provisioning task registry ----
+//
+// A provisioning run (uv into an isolated env) outlives any request, so the
+// gateway starts it and the web client polls. The desktop already streams
+// every output line as a `setup-progress` event; one app-lifetime listener
+// mirrors the LATEST line per task here, and the spawn wrappers below record
+// running/outcome — so the web poll reads exactly what the desktop sees.
+
+#[derive(Clone, Default, serde::Serialize)]
+struct TaskState {
+    running: bool,
+    line: Option<String>,
+    error: Option<String>,
+}
+
+static TASKS: OnceLock<Mutex<HashMap<String, TaskState>>> = OnceLock::new();
+static LISTEN: Once = Once::new();
+
+fn tasks() -> &'static Mutex<HashMap<String, TaskState>> {
+    TASKS.get_or_init(Mutex::default)
+}
+
+fn listen_once(app: &AppHandle) {
+    let handle = app.clone();
+    LISTEN.call_once(move || {
+        handle.listen_any("setup-progress", |event| {
+            let Ok(p) = serde_json::from_str::<serde_json::Value>(event.payload()) else {
+                return;
+            };
+            let (Some(task), Some(line)) = (p["task"].as_str(), p["line"].as_str()) else {
+                return;
+            };
+            tasks().lock().unwrap().entry(task.to_string()).or_default().line =
+                Some(line.to_string());
+        });
+    });
+}
+
+/// Mark `name` running, or refuse while a run is live: two uv runs into one
+/// env race each other (the same reason the desktop store serializes them).
+fn begin(name: &str) -> Result<(), String> {
+    let mut t = tasks().lock().unwrap();
+    let e = t.entry(name.to_string()).or_default();
+    if e.running {
+        return Err(format!("{name} setup is already running"));
+    }
+    *e = TaskState { running: true, line: None, error: None };
+    Ok(())
+}
+
+fn finish(name: &str, error: Option<String>) {
+    let mut t = tasks().lock().unwrap();
+    let e = t.entry(name.to_string()).or_default();
+    e.running = false;
+    e.error = error;
 }
 
 pub struct GatewayHostOps(pub AppHandle);
@@ -73,4 +133,70 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
     fn ssh_disconnect(&self, host: &str) -> Result<(), String> {
         crate::ssh_session::ssh_disconnect(self.0.clone(), host.to_string())
     }
+
+    fn setup_state(&self) -> Result<serde_json::Value, String> {
+        let tasks = tasks().lock().unwrap().clone();
+        let python = crate::science_mcp::science_mcp_python(self.0.clone())?;
+        let j = crate::jupyter::jupyter_status(self.0.clone(), self.0.state());
+        // Deliberately NOT the desktop's JupyterStatus: that one carries the
+        // kernel token and absolute paths, which have no business on the wire.
+        Ok(serde_json::json!({
+            "tasks": tasks,
+            "sciencePython": python,
+            "jupyter": { "installed": j.installed, "running": j.running },
+        }))
+    }
+
+    fn provision_science(&self, package: &str) -> Result<(), String> {
+        // Validate NOW so the owner's request fails loudly, not minutes later
+        // in a polled error field. The install validates again on its own.
+        if !crate::science_mcp::is_safe_package(package) {
+            return Err("invalid package name".into());
+        }
+        listen_once(&self.0);
+        begin("science")?;
+        let app = self.0.clone();
+        let package = package.to_string();
+        tauri::async_runtime::spawn(async move {
+            let r = crate::science_mcp::setup_science_mcp(app, package).await;
+            finish("science", r.err());
+        });
+        Ok(())
+    }
+
+    fn provision_jupyter(&self) -> Result<(), String> {
+        listen_once(&self.0);
+        begin("jupyter")?;
+        let app = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let r = provision_jupyter_run(&app).await;
+            finish("jupyter", r.err());
+        });
+        Ok(())
+    }
+}
+
+/// The desktop's whole "enable Jupyter" flow (setup → start → register), run
+/// host-side so JUPYTER_TOKEN never crosses the wire: the web client only ever
+/// learns installed/running, and the MCP entry is written here, exactly as
+/// `lib/setup.ts enableJupyter` writes it on the desktop.
+async fn provision_jupyter_run(app: &AppHandle) -> Result<(), String> {
+    crate::jupyter::setup_jupyter(app.clone()).await?;
+    let s = crate::jupyter::start_jupyter(app.clone(), app.state())?;
+    let (Some(url), Some(token), Some(command)) = (s.url, s.token, s.mcp_command) else {
+        return Err("setup finished incomplete".into());
+    };
+    osd_core::runtime::patch_opencode_config(
+        &crate::env_of(app),
+        serde_json::json!({ "mcp": { "jupyter": {
+            "type": "local",
+            "command": [command],
+            "enabled": true,
+            "environment": {
+                "JUPYTER_URL": url,
+                "JUPYTER_TOKEN": token,
+                "ALLOW_IMG_OUTPUT": "true",
+            },
+        }}}),
+    )
 }

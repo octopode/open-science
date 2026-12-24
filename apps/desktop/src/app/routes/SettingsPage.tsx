@@ -61,6 +61,7 @@ import {
 } from "@/lib/tauri";
 import { signInMcp, useSetupStore } from "@/lib/setup";
 import { deleteConnector, oauthPaste, oauthSettle, oauthStart, putConnector } from "@/lib/webConnectors";
+import { setupState } from "@/lib/webSetup";
 import { elevationLive, needsElevation, useElevationStore } from "@/lib/webSettings";
 import { isGatewayWeb } from "@/lib/webMode";
 import { customProviderId } from "@/lib/customProviderId";
@@ -368,12 +369,21 @@ function SettingsPageContent() {
       setCatalog(c.all);
       setCustomIds(custom);
       setMcpServers(mcp);
-      setJupyter(await jupyterStatus());
+      // The web client gets the tokenless DTO (`GET /v1/setup`); the row only
+      // needs installed/running to pick its label.
+      setJupyter(
+        isGatewayWeb && !webUser
+          ? await setupState().then(
+              (st) => ({ ...st.jupyter, url: null, token: null, mcp_command: null }),
+              () => null,
+            )
+          : await jupyterStatus(),
+      );
     } catch {
       /* runtime not ready yet */
     }
     return fresh;
-  }, []);
+  }, [webUser]);
 
   // Re-refresh when a provisioning run finishes (setupGeneration bumps) so a
   // newly-enabled MCP shows up even if setup completed while this page was
@@ -1678,9 +1688,7 @@ function SettingsPageContent() {
             <div>
               {/* Curated open-source science connectors — one-click enable. */}
               {canManageMcp &&
-                SCIENCE_CONNECTORS.filter(
-                  (c) => !mcpServers.some((s) => s.name === c.id) && (isTauri || c.type === "remote"),
-                ).map(
+                SCIENCE_CONNECTORS.filter((c) => !mcpServers.some((s) => s.name === c.id)).map(
                   (c) => {
                     // Only a local connector takes an API key — narrow once so the
                     // rest of this card can read plain optional fields either way.
@@ -1713,7 +1721,10 @@ function SettingsPageContent() {
                           <button
                             className={btnAccent("h-8")}
                             onClick={() =>
-                              isGatewayWeb
+                              // A remote connector's web enable ends in the
+                              // paste sign-in; a local one is a provisioning
+                              // run the store relays either way.
+                              isGatewayWeb && c.type === "remote"
                                 ? void (async () => {
                                     try {
                                       await putConnector(c.id, connectorConfig(c));
@@ -1766,7 +1777,7 @@ function SettingsPageContent() {
                   },
                 )}
               {/* Featured: one-click Jupyter (shown until its MCP entry exists). */}
-              {isTauri && !mcpServers.some((s) => s.name === "jupyter") && (
+              {canManageMcp && !mcpServers.some((s) => s.name === "jupyter") && (
                 <div className="flex items-center gap-2.5 border-b border-faint bg-surface px-3 py-2.5 text-[13px]">
                   <NotebookPen size={14} className="shrink-0 text-muted" />
                   <div className="min-w-0 flex-1">
