@@ -2653,10 +2653,42 @@ fn redact_secrets(v: &mut serde_json::Value) {
     }
 }
 
+/// Shape-based masking for proxied config reads, on top of the key-name
+/// heuristic: in ANY object, every value under an `environment` or `headers`
+/// key and every `command` element past the program itself is masked. The
+/// sidecar's GENERATED config nests entries under shapes this gateway does
+/// not control (`mcp.servers.<name>`, …), so the pass is recursive and
+/// shape-agnostic — key-name heuristics miss names like GEOMCP_EMAIL and
+/// never look inside arrays, and this read is served to every principal.
+fn redact_structural(v: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = v else {
+        if let serde_json::Value::Array(a) = v {
+            a.iter_mut().for_each(redact_structural);
+        }
+        return;
+    };
+    for (k, val) in map.iter_mut() {
+        match (k.as_str(), &mut *val) {
+            ("environment" | "headers", serde_json::Value::Object(inner)) => {
+                for e in inner.values_mut() {
+                    *e = serde_json::Value::String("__redacted__".into());
+                }
+            }
+            ("command", serde_json::Value::Array(argv)) => {
+                for e in argv.iter_mut().skip(1) {
+                    *e = serde_json::Value::String("__redacted__".into());
+                }
+            }
+            _ => redact_structural(val),
+        }
+    }
+}
+
 fn redact_config(body: &[u8]) -> Vec<u8> {
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(mut v) => {
             redact_secrets(&mut v);
+            redact_structural(&mut v);
             serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec())
         }
         // Never forward an unparseable body — it could still contain a key.
@@ -3249,7 +3281,14 @@ fn connector_oauth_start(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name:
         // One at a time: the pasted callback must belong to exactly one
         // attempt, and the sidecar holds each attempt's port until it expires.
         let held = ctx.shared.oauth_attempt.lock().unwrap();
-        if let Some(a) = held.as_ref().filter(|a| !a.expired()) {
+        // A consumed attempt no longer owns the paste: the code went to the
+        // sidecar already, so a new sign-in may replace the record.
+        //
+        // Check-then-store, not one reservation: two concurrent elevated
+        // starts can both pass and the loser's listener idles out. Accepted —
+        // both callers are the elevated owner, and holding the lock across
+        // the sidecar call would be worse.
+        if let Some(a) = held.as_ref().filter(|a| !a.expired() && !a.consumed) {
             return respond_json(
                 stream,
                 409,
@@ -3292,6 +3331,7 @@ fn connector_oauth_start(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name:
         attempt: attempt.to_string(),
         port,
         expires,
+        consumed: false,
     });
     respond_json(
         stream,
@@ -3313,11 +3353,20 @@ fn connector_oauth_status(stream: &mut TcpStream, ctx: &Ctx, name: &str) {
     }
     let path = format!("/api/integration/{}/connect/oauth/{}", a.integration, a.attempt);
     match upstream_json(upstream_get(ctx, &path, &[])) {
-        Ok(d) => respond_json(
-            stream,
-            200,
-            &serde_json::json!({ "status": d["status"], "message": d["message"] }).to_string(),
-        ),
+        Ok(d) => {
+            if d["status"] != "pending" {
+                // Final: release the record so the next sign-in can start.
+                let mut held = ctx.shared.oauth_attempt.lock().unwrap();
+                if held.as_ref().is_some_and(|h| h.attempt == a.attempt) {
+                    *held = None;
+                }
+            }
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({ "status": d["status"], "message": d["message"] }).to_string(),
+            )
+        }
         Err((code, e)) => respond_json(stream, code, &err_json(&e)),
     }
 }
@@ -3340,6 +3389,10 @@ fn paste_client() -> &'static reqwest::blocking::Client {
 /// attempt's own loopback listener; the query carries the one-time code and is
 /// never logged or audited. The listener answers one request and closes, so
 /// the attempt is consumed here whatever the outcome.
+///
+/// Unlike the ssh answer, no loopback-peer check: the code is useless without
+/// the sidecar's own PKCE verifier, which never leaves this machine, so an
+/// eavesdropped code cannot be exchanged elsewhere.
 fn connector_oauth_paste(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name: &str) {
     if !elevated(req, ctx) {
         return respond_json(stream, 403, NEEDS_ELEVATION);
@@ -3350,6 +3403,9 @@ fn connector_oauth_paste(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name:
     let taken = {
         let mut held = ctx.shared.oauth_attempt.lock().unwrap();
         match held.as_ref() {
+            Some(a) if a.name == name && !a.expired() && a.consumed => {
+                return respond_json(stream, 409, &err_json("the callback was already pasted: wait for the verdict"))
+            }
             Some(a) if a.name == name && !a.expired() => held.take(),
             Some(a) if a.name != name => {
                 return respond_json(stream, 409, &err_json("the running sign-in belongs to another connector"))
@@ -3374,8 +3430,12 @@ fn connector_oauth_paste(stream: &mut TcpStream, req: &Request, ctx: &Ctx, name:
     if sent.is_err() {
         return respond_json(stream, 502, &err_json("the sign-in's window is gone: start it again"));
     }
-    // What matters now is the attempt's verdict, not the listener's HTML.
+    // The code reached the sidecar, which may still be exchanging it when this
+    // route answers "pending". Keep the record — marked consumed — so the
+    // status route can serve the verdict until it is final or the attempt
+    // expires. (Dropping it here made every settle poll 404.)
     let path = format!("/api/integration/{}/connect/oauth/{}", a.integration, a.attempt);
+    *ctx.shared.oauth_attempt.lock().unwrap() = Some(crate::connectors::OauthAttempt { consumed: true, ..a });
     match upstream_json(upstream_get(ctx, &path, &[])) {
         Ok(d) => respond_json(
             stream,
@@ -5402,6 +5462,19 @@ mod tests {
         assert_eq!(v["nested"][0]["clientSecret"], "__redacted__");
         // Unparseable input must not leak.
         assert_eq!(redact_config(b"sk-not-json"), b"{}");
+
+        // The sidecar's GENERATED config (`mcp.servers.<name>`) is a shape
+        // the gateway does not control: env values whose key name trips no
+        // heuristic (GEOMCP_EMAIL), header values and argv flags must still
+        // be masked — structurally — while the program itself survives.
+        let gen = br#"{"mcp":{"servers":{"geo":{"command":["/usr/bin/python","-m","geo","--key","sk-arg"],"environment":{"GEOMCP_EMAIL":"who@example.edu"},"headers":{"X-Auth":"h-secret"}}}}}"#;
+        let v: serde_json::Value = serde_json::from_slice(&redact_config(gen)).unwrap();
+        let geo = &v["mcp"]["servers"]["geo"];
+        assert_eq!(geo["command"][0], "/usr/bin/python");
+        assert_eq!(geo["command"][3], "__redacted__");
+        assert_eq!(geo["command"][4], "__redacted__");
+        assert_eq!(geo["environment"]["GEOMCP_EMAIL"], "__redacted__");
+        assert_eq!(geo["headers"]["X-Auth"], "__redacted__");
     }
 
     #[test]
@@ -5579,6 +5652,54 @@ mod tests {
             r#"{"url":"http://127.0.0.1:1234/callback?code=x&state=y"}"#,
         );
         assert_eq!(status, 404, "{body}");
+
+        // The paste's life, with the attempt planted (no sidecar runs here)
+        // and a single-shot listener standing in for the sidecar's callback
+        // port. One paste forwards the code and must LEAVE the record behind
+        // (consumed) — dropping it made every settle poll 404 — a second
+        // paste is refused, and a new sign-in may replace a consumed record.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cb_port = listener.local_addr().unwrap().port();
+        let answered = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+        });
+        let shared = state.running.lock().unwrap().as_ref().unwrap().shared.clone();
+        *shared.oauth_attempt.lock().unwrap() = Some(crate::connectors::OauthAttempt {
+            name: "pp".into(),
+            integration: "mcp_1".into(),
+            attempt: "at1".into(),
+            port: cb_port,
+            expires: crate::connectors::now_secs() + 600,
+            consumed: false,
+        });
+        // While the paste is still owed, no second sign-in may start.
+        let (status, body) = call_with(port, "POST", "/v1/connectors/pp/oauth", &lifted, "{}");
+        assert_eq!(status, 409, "{body}");
+        // The paste forwards the code; the verdict read fails (no sidecar),
+        // but the record must survive as consumed for the status poll.
+        let paste = format!(r#"{{"url":"http://127.0.0.1:{cb_port}/callback?code=x&state=y"}}"#);
+        let (_, _) = call_with(port, "POST", "/v1/connectors/pp/oauth/callback", &lifted, &paste);
+        answered.join().unwrap();
+        assert!(
+            shared.oauth_attempt.lock().unwrap().as_ref().is_some_and(|a| a.consumed),
+            "the pasted attempt must stay, marked consumed, for the status poll"
+        );
+        // The status poll finds it (anything but the blocker's 404).
+        let (status, body) = call(port, "GET", "/v1/connectors/pp/oauth", "");
+        assert_ne!(status, 404, "{body}");
+        // A second paste is refused: the listener answers exactly once.
+        let (status, body) = call_with(port, "POST", "/v1/connectors/pp/oauth/callback", &lifted, &paste);
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("already pasted"), "{body}");
+        // A consumed record no longer blocks the next sign-in: the guard
+        // passes and the start fails later, on the missing runtime, not 409.
+        let (status, body) = call_with(port, "POST", "/v1/connectors/pp/oauth", &lifted, "{}");
+        assert_ne!(status, 409, "{body}");
+        *shared.oauth_attempt.lock().unwrap() = None;
 
         // Remove takes elevation too, and really removes.
         let (status, body) = call(port, "DELETE", "/v1/connectors/pp", "");
@@ -6542,7 +6663,6 @@ mod tests {
     #[test]
     fn web_acp_needs_the_switch_and_runs_only_published_commands() {
         let (env, dir, fake, state, port, account) = acp_gateway("acp");
-        let token = Some("Bearer t");
         let start_claude = r#"{"agent":"cli-claude-code"}"#;
 
         // Off by default: nobody starts an agent, and whoami says so.

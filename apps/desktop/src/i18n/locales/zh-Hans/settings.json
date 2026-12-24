@@ -219,6 +219,7 @@
     "signInDone": "{{name}} 已登录",
     "signInFailed": "登录失败：{{message}}",
     "pasteHint": "在打开的标签页中授权 {{name}}。浏览器最后会停在一个无法访问的 127.0.0.1 页面——复制该页面的地址并粘贴到这里。",
+    "openProvider": "打开提供方页面",
     "finishSignIn": "完成登录",
     "finishing": "正在完成…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

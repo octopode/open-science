@@ -220,6 +220,7 @@
     "signInDone": "{{name}} angemeldet",
     "signInFailed": "Anmeldung fehlgeschlagen: {{message}}",
     "pasteHint": "Bestätigen Sie {{name}} im geöffneten Tab. Ihr Browser endet auf einer nicht erreichbaren 127.0.0.1-Seite — kopieren Sie deren Adresse und fügen Sie sie hier ein.",
+    "openProvider": "Anbieterseite öffnen",
     "finishSignIn": "Anmeldung abschließen",
     "finishing": "Wird abgeschlossen…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

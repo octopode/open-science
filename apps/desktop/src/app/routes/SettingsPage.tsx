@@ -60,7 +60,7 @@ import {
   type ProbedModel,
 } from "@/lib/tauri";
 import { signInMcp, useSetupStore } from "@/lib/setup";
-import { deleteConnector, oauthPaste, oauthSettle, oauthStart, putConnector } from "@/lib/webConnectors";
+import { awaitConnectorReady, deleteConnector, oauthForget, oauthPaste, oauthSettle, oauthStart, putConnector } from "@/lib/webConnectors";
 import { setupState, settleSetup } from "@/lib/webSetup";
 import { browserClose, browserState, provisionBrowser } from "@/lib/webBrowser";
 import { elevationLive, needsElevation, useElevationStore } from "@/lib/webSettings";
@@ -277,7 +277,7 @@ function SettingsPageContent() {
   const [connectorKeys, setConnectorKeys] = useState<Record<string, string>>({});
   // A remote connector's sign-in from the browser: the provider tab is open
   // and the user owes us the callback address it dead-ends on.
-  const [mcpSignIn, setMcpSignIn] = useState<{ name: string; paste: string; busy: boolean } | null>(null);
+  const [mcpSignIn, setMcpSignIn] = useState<{ name: string; url: string; paste: string; busy: boolean } | null>(null);
   useElevationStore((st) => st.until);
   const connectorsLocked = isGatewayWeb && !elevationLive();
   // Writes from a browser need the owner (webUser sees none of this section).
@@ -411,6 +411,7 @@ function SettingsPageContent() {
 
   // Detect Chrome + profiles once connected, and re-detect after a provisioning
   // run (a Chrome download can appear between renders).
+  const appliedBrowserCurrent = useRef<string | null>(null);
   useEffect(() => {
     if (!connected) return;
     if (isGatewayWeb) {
@@ -425,6 +426,11 @@ function SettingsPageContent() {
           if (!st.chrome) setBrowserProfile((p) => (p === PRIVATE_BROWSER ? p : PRIVATE_BROWSER));
           const c = st.current;
           if (!c) return;
+          // This effect re-runs on every provisioning bump; re-applying an
+          // UNCHANGED entry would discard the user's in-progress form edits.
+          const sig = JSON.stringify(c);
+          if (sig === appliedBrowserCurrent.current) return;
+          appliedBrowserCurrent.current = sig;
           setBrowserProfile(c.hasExecutablePath ? c.profile : PRIVATE_BROWSER);
           setBrowserHeaded(c.headed);
           setBrowserDomains(
@@ -972,9 +978,13 @@ function SettingsPageContent() {
 
   const startWebMcpSignIn = async (name: string) => {
     try {
+      // A just-written entry needs a beat to reach the sidecar's row list.
+      await awaitConnectorReady(name, true);
       const { url } = await oauthStart(name);
+      // Best effort only: Safari blocks a window this long after the tap, so
+      // the paste panel renders the same link for the user to open.
       window.open(url, "_blank", "noopener");
-      setMcpSignIn({ name, paste: "", busy: false });
+      setMcpSignIn({ name, url, paste: "", busy: false });
     } catch (e) {
       mcpSignInErr(e);
     }
@@ -1830,7 +1840,7 @@ function SettingsPageContent() {
                   <button
                     className={btnAccent("h-8")}
                     onClick={() => void useSetupStore.getState().enableJupyter()}
-                    disabled={jupyterBusy || busy}
+                    disabled={jupyterBusy || busy || connectorsLocked}
                   >
                     {jupyterBusy ? (
                       <>
@@ -1903,7 +1913,15 @@ function SettingsPageContent() {
               {mcpSignIn && (
                 <div className="space-y-2 border-t border-faint bg-surface-2/50 p-3">
                   <p className="text-xs leading-relaxed text-muted">
-                    {t("mcp.pasteHint", { name: mcpSignIn.name })}
+                    {t("mcp.pasteHint", { name: mcpSignIn.name })}{" "}
+                    <a
+                      href={mcpSignIn.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-accent underline"
+                    >
+                      {t("mcp.openProvider")}
+                    </a>
                   </p>
                   <div className="flex gap-2">
                     <input
@@ -1931,7 +1949,12 @@ function SettingsPageContent() {
                     </button>
                     <button
                       className="shrink-0 text-xs text-muted hover:text-text"
-                      onClick={() => setMcpSignIn(null)}
+                      onClick={() => {
+                        // Release the gateway's attempt record too, or the
+                        // next Sign in is refused until it expires.
+                        void oauthForget(mcpSignIn.name).catch(() => undefined);
+                        setMcpSignIn(null);
+                      }}
                       disabled={mcpSignIn.busy}
                     >
                       {t("common:actions.cancel")}

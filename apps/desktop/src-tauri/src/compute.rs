@@ -93,7 +93,9 @@ fn parse_probe(stdout: &str) -> ComputeProbe {
 /// could smuggle an ssh option (leading `-`) or shell metacharacters.
 pub(crate) fn is_safe_host(host: &str) -> bool {
     let rest = host.split_once('@').map(|(u, h)| {
-        (!u.is_empty() && u.chars().all(is_host_char)).then_some(h)
+        // The whole string is one argv element, so a leading `-` on the USER
+        // part would also read as an ssh option (`-Fuser@host`).
+        (!u.is_empty() && !u.starts_with('-') && u.chars().all(is_host_char)).then_some(h)
     });
     let host_part = match rest {
         Some(Some(h)) => h,
@@ -626,6 +628,7 @@ Host gitea-self-hosted
         assert!(is_safe_host("gpu+login"));
         assert!(!is_safe_host(""));
         assert!(!is_safe_host("-oProxyCommand=evil"));
+        assert!(!is_safe_host("-Fconfig@host"));
         assert!(!is_safe_host("alice@-evil"));
         assert!(!is_safe_host("host; rm -rf /"));
         assert!(!is_safe_host("host cmd"));

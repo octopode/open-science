@@ -41,6 +41,20 @@ export async function deleteConnector(name: string): Promise<void> {
   if (!res.ok) throw await refuse(res);
 }
 
+/** A fresh write reaches the sidecar within about a second (it watches the
+ *  config file); until then its row list does not carry the entry, so a
+ *  sign-in start answers 400 and the settings list looks stale. Wait —
+ *  bounded, silently — for the row; the caller's next step speaks for itself
+ *  if the runtime still is not ready. */
+export async function awaitConnectorReady(name: string, signIn = false): Promise<void> {
+  for (let i = 0; i < 8; i++) {
+    const rows = await listConnectors().catch(() => null);
+    const row = rows?.find((r) => r.name === name);
+    if (row && (signIn ? row.canSignIn : row.status !== "unknown")) return;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
 export interface OauthStart {
   /** The provider page to open in this browser. */
   url: string;

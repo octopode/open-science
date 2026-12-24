@@ -176,6 +176,8 @@ pub fn jupyter_status(app: AppHandle, state: State<'_, JupyterState>) -> Jupyter
 /// with a readable error when a download stalls (see uv::run_uv).
 #[tauri::command]
 pub async fn setup_jupyter(app: AppHandle) -> Result<(), String> {
+    // One run at a time, from the desktop OR the gateway (see TaskGuard).
+    let _guard = crate::host_ops::TaskGuard::begin("jupyter")?;
     let dir = env_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 

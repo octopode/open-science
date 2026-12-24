@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Loader2, LogIn, RefreshCw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -18,7 +18,7 @@ import {
 } from "@/lib/compute";
 import { isGatewayWeb } from "@/lib/webMode";
 import { useRuntimeStore } from "@/lib/runtime";
-import { useElevationStore } from "@/lib/webSettings";
+import { needsElevation, useElevationStore } from "@/lib/webSettings";
 import { isSignedIn, useSshStore } from "@/lib/ssh";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/cn";
@@ -42,7 +42,14 @@ export function RemoteComputeCard() {
   // until it is live they fail with the "unlock first" message, and a fresh
   // unlock re-probes (the subscription below re-runs the load effect).
   const available = isTauri || (isGatewayWeb && !webUser);
-  const unlockGen = useElevationStore((st) => st.until);
+  const until = useElevationStore((st) => st.until);
+  // Bump only when an unlock ARRIVES: `until` also drops to 0 when the
+  // elevation lapses, and re-probing then would repaint good capability rows
+  // with the refusal.
+  const unlockGen = useRef(0);
+  const lastUntil = useRef(0);
+  if (until > 0 && lastUntil.current === 0) unlockGen.current += 1;
+  lastUntil.current = until;
   const [hosts, setHosts] = useState<string[]>([]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [draft, setDraft] = useState("");
@@ -94,10 +101,10 @@ export function RemoteComputeCard() {
     } catch (e) {
       setProbes((p) => ({
         ...p,
-        [host]: { reachable: false, message: e instanceof Error ? e.message : String(e) } as ComputeProbe,
+        [host]: { reachable: false, message: errText(e, t) } as ComputeProbe,
       }));
     }
-  }, []);
+  }, [t]);
 
   const loadMachines = useCallback(async () => {
     const list = await computeMachines().catch(() => []);
@@ -105,11 +112,12 @@ export function RemoteComputeCard() {
     list.forEach((m) => void probe(m.host));
   }, [probe]);
 
+  const unlocks = unlockGen.current;
   useEffect(() => {
     if (!available) return;
     void listSshHosts().then(setHosts).catch(() => undefined);
     void loadMachines();
-  }, [available, loadMachines, unlockGen]);
+  }, [available, loadMachines, unlocks]);
 
   useEffect(() => {
     for (const host of connectedHosts ? connectedHosts.split(",") : []) {
@@ -127,7 +135,7 @@ export function RemoteComputeCard() {
       setDraft("");
       await loadMachines(); // probes every listed machine, including this new host
     } catch (e) {
-      setAddError(e instanceof Error ? e.message : String(e));
+      setAddError(errText(e, t));
     } finally {
       setAdding(false);
     }
@@ -138,7 +146,7 @@ export function RemoteComputeCard() {
       await removeComputeMachine(host);
       setMachines((m) => m.filter((x) => x.host !== host));
     } catch (e) {
-      toast.error(`${t("toast.couldNotRemove")}: ${e instanceof Error ? e.message : String(e)}`);
+      toast.error(`${t("toast.couldNotRemove")}: ${errText(e, t)}`);
     }
   };
 
@@ -147,7 +155,7 @@ export function RemoteComputeCard() {
       await computeCancel(host, id);
     } catch (e) {
       toast.error(
-        `${t("remoteCompute.toast.couldNotCancel", { id })}: ${e instanceof Error ? e.message : String(e)}`,
+        `${t("remoteCompute.toast.couldNotCancel", { id })}: ${errText(e, t)}`,
       );
       return;
     }
@@ -414,6 +422,12 @@ function SlurmQueue({
       ))}
     </div>
   );
+}
+
+/** The elevation refusal names its fix; anything else speaks for itself. */
+function errText(e: unknown, t: TFn): string {
+  if (needsElevation(e)) return t("web.needsUnlock");
+  return e instanceof Error ? e.message : String(e);
 }
 
 /** Collapsed identity chips, e.g. ["16 cores", "64 GB", "2× RTX 3090", "1.2 TB free"]. */

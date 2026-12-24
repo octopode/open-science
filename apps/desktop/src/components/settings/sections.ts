@@ -32,8 +32,8 @@ export const SETTINGS_SECTIONS = [
   // and runs tools. Which agent answers is under Agents.
   { key: "network", icon: IconApiOutlineRegular, desktopOnly: true, webOwner: true },
   // Connector entries are config the gateway can read and (elevated) write;
-  // a remote server's OAuth completes by paste. Provisioned local connectors
-  // and Jupyter still need the desktop shell and stay hidden on the web.
+  // a remote server's OAuth completes by paste. Provisioning (science
+  // connectors, Jupyter) runs on the host and relays over /v1/setup.
   { key: "connectors", icon: IconCordisPluginOutlineRegular, desktopOnly: true, webOwner: true },
   // Browser control's entry is a connector write; the host-only pieces
   // (sidecar paths, Chrome detection, the daemon) relay over /v1/browser.

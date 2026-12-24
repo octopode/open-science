@@ -37,6 +37,10 @@ pub struct OauthAttempt {
     /// Unix seconds after which the attempt is dead (the sidecar expires its
     /// attempts after ten minutes; this mirrors the value it reports).
     pub expires: u64,
+    /// True once the pasted callback was forwarded to the listener. The
+    /// record then only serves the status route (the sidecar still exchanges
+    /// the code); a second paste is refused, and a new sign-in may replace it.
+    pub consumed: bool,
 }
 
 pub fn now_secs() -> u64 {
@@ -83,14 +87,27 @@ pub fn check_entry(entry: &serde_json::Value) -> Result<String, String> {
             if cmd.is_empty() || !cmd.iter().all(|v| v.is_string()) {
                 return Err("command is a non-empty array of strings".into());
             }
-            cmd.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+            // Only the program: arguments can carry secrets (`--key sk-…`),
+            // and the summary becomes an audit line.
+            let program = cmd[0].as_str().unwrap_or_default().to_string();
+            if cmd.len() > 1 { format!("{program} (+{} args)", cmd.len() - 1) } else { program }
         }
         "remote" => {
             let url = obj.get("url").and_then(|v| v.as_str()).ok_or("a remote entry needs a url")?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err("url must be http(s)".into());
             }
-            url.to_string()
+            // Scheme, host and path only: a hosted MCP URL can carry
+            // credentials in its userinfo (`user:pass@`) or query
+            // (`?api_key=…`), and the audit log must never hold them.
+            let (scheme, rest) = url.split_at(url.find("://").map(|i| i + 3).unwrap_or(0));
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let rest = match (rest.find('@'), rest.find('/')) {
+                (Some(at), Some(slash)) if at < slash => &rest[at + 1..],
+                (Some(at), None) => &rest[at + 1..],
+                _ => rest,
+            };
+            format!("{scheme}{rest}")
         }
         other => return Err(format!("type {other:?} is neither \"local\" nor \"remote\"")),
     };
@@ -98,6 +115,12 @@ pub fn check_entry(entry: &serde_json::Value) -> Result<String, String> {
         let map = env.as_object().ok_or("environment is a map of strings")?;
         if !map.values().all(|v| v.is_string()) {
             return Err("environment is a map of strings".into());
+        }
+    }
+    if let Some(headers) = obj.get("headers") {
+        let map = headers.as_object().ok_or("headers is a map of strings")?;
+        if !map.values().all(|v| v.is_string()) {
+            return Err("headers is a map of strings".into());
         }
     }
     // The audit line: what runs or where it connects, and which env NAMES are
@@ -178,8 +201,10 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
+            // Decode from the BYTES: slicing the str can panic mid-multibyte.
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }
@@ -232,12 +257,23 @@ mod tests {
         let remote = json!({"type":"remote","url":"https://mcp.paperpile.com/","enabled":true});
         assert_eq!(check_entry(&remote).unwrap(), "https://mcp.paperpile.com/");
 
-        let local = json!({"type":"local","command":["/usr/bin/py","-m","x"],
+        // The summary becomes an audit line: a URL's userinfo and query can
+        // carry credentials and must not survive into it.
+        let loaded = json!({"type":"remote","url":"https://user:pw@mcp.example.org/mcp?api_key=sk-q"});
+        let line = check_entry(&loaded).unwrap();
+        assert_eq!(line, "https://mcp.example.org/mcp");
+
+        // Arguments can carry secrets (`--key sk-…`): only the program and an
+        // argument count are summarized; env NAMES appear, values never.
+        let local = json!({"type":"local","command":["/usr/bin/py","-m","x","--key","sk-arg"],
             "environment":{"MP_API_KEY":"sk-secret","GEOMCP_EMAIL":"a@b.c"}});
         let line = check_entry(&local).unwrap();
-        assert!(line.contains("/usr/bin/py -m x"));
+        assert!(line.contains("/usr/bin/py (+4 args)"), "{line}");
         assert!(line.contains("GEOMCP_EMAIL") && line.contains("MP_API_KEY"));
-        assert!(!line.contains("sk-secret") && !line.contains("a@b.c"));
+        assert!(!line.contains("sk-secret") && !line.contains("a@b.c") && !line.contains("sk-arg"));
+
+        // headers are shape-checked like environment.
+        assert!(check_entry(&json!({"type":"remote","url":"https://x","headers":{"A":1}})).is_err());
 
         assert!(check_entry(&json!({"type":"remote"})).is_err());
         assert!(check_entry(&json!({"type":"local","command":[]})).is_err());
@@ -303,7 +339,7 @@ mod tests {
     #[test]
     fn an_attempt_expires_by_the_clock() {
         let live = OauthAttempt { name: "x".into(), integration: "i".into(), attempt: "a".into(),
-            port: 1, expires: now_secs() + 600 };
+            port: 1, expires: now_secs() + 600, consumed: false };
         assert!(!live.expired());
         let dead = OauthAttempt { expires: now_secs().saturating_sub(1), ..live };
         assert!(dead.expired());

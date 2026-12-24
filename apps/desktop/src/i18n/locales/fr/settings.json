@@ -220,6 +220,7 @@
     "signInDone": "{{name}} connecté",
     "signInFailed": "Échec de la connexion : {{message}}",
     "pasteHint": "Autorisez {{name}} dans l'onglet ouvert. Votre navigateur aboutira sur une page 127.0.0.1 inaccessible — copiez son adresse et collez-la ici.",
+    "openProvider": "Ouvrir la page du fournisseur",
     "finishSignIn": "Terminer la connexion",
     "finishing": "En cours…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

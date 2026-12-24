@@ -219,6 +219,7 @@
     "signInDone": "{{name}} にサインインしました",
     "signInFailed": "サインインに失敗しました: {{message}}",
     "pasteHint": "開いたタブで {{name}} を承認してください。ブラウザは到達できない 127.0.0.1 のページで止まります。そのアドレスをコピーしてここに貼り付けてください。",
+    "openProvider": "プロバイダーのページを開く",
     "finishSignIn": "サインインを完了",
     "finishing": "完了中…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

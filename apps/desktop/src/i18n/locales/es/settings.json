@@ -220,6 +220,7 @@
     "signInDone": "{{name}} conectado",
     "signInFailed": "Error al iniciar sesión: {{message}}",
     "pasteHint": "Autorice {{name}} en la pestaña abierta. Su navegador terminará en una página 127.0.0.1 inaccesible: copie esa dirección y péguela aquí.",
+    "openProvider": "Abrir la página del proveedor",
     "finishSignIn": "Completar inicio de sesión",
     "finishing": "Completando…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

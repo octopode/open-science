@@ -55,23 +55,46 @@ fn listen_once(app: &AppHandle) {
     });
 }
 
-/// Mark `name` running, or refuse while a run is live: two uv runs into one
-/// env race each other (the same reason the desktop store serializes them).
-fn begin(name: &str) -> Result<(), String> {
-    let mut t = tasks().lock().unwrap();
-    let e = t.entry(name.to_string()).or_default();
-    if e.running {
-        return Err(format!("{name} setup is already running"));
-    }
-    *e = TaskState { running: true, line: None, error: None };
-    Ok(())
-}
-
 fn finish(name: &str, error: Option<String>) {
     let mut t = tasks().lock().unwrap();
     let e = t.entry(name.to_string()).or_default();
     e.running = false;
     e.error = error;
+}
+
+/// The registry's exclusion, held by the RUN itself: the setup commands take
+/// one at their top, so a desktop click and a gateway request contend for the
+/// same slot (two uv runs into one env race each other), and an unwinding run
+/// releases it on drop instead of wedging "already running" until restart.
+pub(crate) struct TaskGuard(&'static str);
+
+impl TaskGuard {
+    pub(crate) fn begin(name: &'static str) -> Result<Self, String> {
+        let mut t = tasks().lock().unwrap();
+        let e = t.entry(name.to_string()).or_default();
+        if e.running {
+            return Err(format!("{name} setup is already running"));
+        }
+        *e = TaskState { running: true, line: None, error: None };
+        Ok(TaskGuard(name))
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        // No outcome here: the caller that saw the result records it after
+        // this drop (`finish` below); a panic leaves error unset, not a wedge.
+        finish(self.0, None);
+    }
+}
+
+/// The gateway's synchronous refusal (409) while a run is live. The guard
+/// inside the command is the real exclusion; this only answers early.
+fn refuse_running(name: &str) -> Result<(), String> {
+    if tasks().lock().unwrap().get(name).is_some_and(|e| e.running) {
+        return Err(format!("{name} setup is already running"));
+    }
+    Ok(())
 }
 
 pub struct GatewayHostOps(pub AppHandle);
@@ -154,10 +177,12 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
             return Err("invalid package name".into());
         }
         listen_once(&self.0);
-        begin("science")?;
+        refuse_running("science")?;
         let app = self.0.clone();
         let package = package.to_string();
         tauri::async_runtime::spawn(async move {
+            // The command holds the TaskGuard; recording the outcome AFTER it
+            // returns (and its guard dropped) is what the web poll reads.
             let r = crate::science_mcp::setup_science_mcp(app, package).await;
             finish("science", r.err());
         });
@@ -166,7 +191,7 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
 
     fn provision_jupyter(&self) -> Result<(), String> {
         listen_once(&self.0);
-        begin("jupyter")?;
+        refuse_running("jupyter")?;
         let app = self.0.clone();
         tauri::async_runtime::spawn(async move {
             let r = provision_jupyter_run(&app).await;
@@ -177,7 +202,7 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
 
     fn provision_browser(&self) -> Result<(), String> {
         listen_once(&self.0);
-        begin("browser")?;
+        refuse_running("browser")?;
         let app = self.0.clone();
         tauri::async_runtime::spawn(async move {
             let r = crate::browser::setup_browser_chrome(app).await;
@@ -194,9 +219,11 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
         let profiles =
             tauri::async_runtime::block_on(crate::browser::agent_browser_profiles(app.clone()))
                 .unwrap_or_default();
+        // Display only — and a proxy URL may carry credentials in its
+        // userinfo, which must not be served to the un-elevated token.
         let proxy = crate::runtime::get_proxy_setting(app.clone())
             .ok()
-            .and_then(|p| p["effective"].as_str().map(str::to_string));
+            .and_then(|p| p["effective"].as_str().map(strip_userinfo));
         // The live entry's settings, parsed HERE: the web client's config
         // reads are structurally masked, so this is where its form state
         // comes from. Nothing in the entry is a secret — paths and flags.
@@ -214,6 +241,19 @@ impl osd_core::gateway::HostOps for GatewayHostOps {
 
     fn browser_close(&self) -> Result<(), String> {
         tauri::async_runtime::block_on(crate::browser::close_agent_browser(self.0.clone()))
+    }
+}
+
+/// `scheme://host:port/...` with any `user:pass@` removed.
+fn strip_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let (scheme, rest) = url.split_at(scheme_end + 3);
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 

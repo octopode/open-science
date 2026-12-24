@@ -289,6 +289,8 @@ const STALL_SECS: u64 = 600;
 /// proxy. Kills + fails on a long silence rather than hanging the UI forever.
 #[tauri::command]
 pub async fn setup_browser_chrome(app: AppHandle) -> Result<(), String> {
+    // One download at a time, from the desktop OR the gateway (see TaskGuard).
+    let _guard = crate::host_ops::TaskGuard::begin("browser")?;
     let mut cmd = app
         .shell()
         .sidecar("osd-agent-browser")

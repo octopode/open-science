@@ -316,6 +316,12 @@ exists only in flight. Honest limits: the shared master is host-owned, so
 web revocation kills no ssh session; and the desktop may surface the same
 prompt — that is one sign-in seen from two places, not two sign-ins.
 
+Against a headless `osd server` (no desktop shell, so no `HostOps`), these
+sections still render for the owner and every action answers 409 "the desktop
+app is not attached" — the same posture phase 2's owner writes already have
+there, honest rather than hidden, and acceptable because the headless server
+is a development surface, not the product.
+
 **Provisioning, by poll.** A `uv` install outlives any request, so the host
 runs it and the browser polls `GET /v1/setup` for the same lines the desktop
 streams as `setup-progress` events — no new event plumbing, one run per task.

@@ -22,7 +22,7 @@ import {
 } from "./tauri";
 import { SCIENCE_CONNECTORS, connectorConfig } from "./scienceConnectors";
 import { isGatewayWeb } from "./webMode";
-import { deleteConnector, putConnector } from "./webConnectors";
+import { awaitConnectorReady, deleteConnector, putConnector } from "./webConnectors";
 import { provisionJupyter, provisionScience, settleSetup } from "./webSetup";
 import { browserClose, browserState } from "./webBrowser";
 import { BROWSER_MCP_ID, buildBrowserMcpConfig } from "./browser";
@@ -110,6 +110,9 @@ export const useSetupStore = create<SetupState>((set, get) => ({
         // this side only relays the live output lines.
         await provisionJupyter();
         await settleSetup("jupyter", (line) => set({ line }));
+        // The host wrote the entry; wait for the sidecar's reload so the
+        // refresh that follows sees it (or the Enable row looks undone).
+        await awaitConnectorReady("jupyter");
       } else {
         await setupJupyter();
         const s = await startJupyter();
@@ -165,6 +168,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
         const { sciencePython } = await settleSetup("science", (line) => set({ line }));
         if (!sciencePython) throw new Error("setup finished incomplete");
         await putConnector(c.id, connectorConfig(c, sciencePython, apiKey));
+        await awaitConnectorReady(c.id);
       } else {
         toast.success(`Setting up ${c.label} — first run downloads a managed Python, please wait…`);
         const python = await setupScienceMcp(c.pkg);

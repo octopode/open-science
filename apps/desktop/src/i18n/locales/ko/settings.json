@@ -219,6 +219,7 @@
     "signInDone": "{{name}} 로그인됨",
     "signInFailed": "로그인 실패: {{message}}",
     "pasteHint": "열린 탭에서 {{name}}을(를) 승인하세요. 브라우저는 접근할 수 없는 127.0.0.1 페이지에서 멈춥니다. 그 주소를 복사해 여기에 붙여넣으세요.",
+    "openProvider": "제공자 페이지 열기",
     "finishSignIn": "로그인 완료",
     "finishing": "완료 중…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

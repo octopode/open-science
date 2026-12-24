@@ -48,8 +48,14 @@ export async function settleSetup(
     const state = await setupState();
     const t = state.tasks[task];
     if (t?.line) onLine(t.line);
-    if (!t || !t.running) {
-      if (t?.error) throw new Error(t.error);
+    if (!t) {
+      // The task registry is process-static: a missing entry here means the
+      // desktop app restarted mid-run, and the run's fate is unknown. Saying
+      // "done" could write a connector entry over a half-made install.
+      throw new Error("the desktop app restarted during setup — try again");
+    }
+    if (!t.running) {
+      if (t.error) throw new Error(t.error);
       return state;
     }
     if (Date.now() >= deadline) throw new Error("setup is taking too long — see the desktop app");

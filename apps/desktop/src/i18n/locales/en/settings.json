@@ -220,6 +220,7 @@
     "signInDone": "{{name}} signed in",
     "signInFailed": "Sign-in failed: {{message}}",
     "pasteHint": "Approve {{name}} in the tab that opened. Your browser will end on an unreachable 127.0.0.1 page — copy that page's address and paste it here.",
+    "openProvider": "Open the provider page",
     "finishSignIn": "Finish sign-in",
     "finishing": "Finishing…",
     "pastePlaceholder": "http://127.0.0.1:…/callback?code=…"

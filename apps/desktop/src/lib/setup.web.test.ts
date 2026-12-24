@@ -34,6 +34,9 @@ vi.mock("./webConnectors", () => ({
   deleteConnector: vi.fn(async (name: string) => {
     calls.push(`delete ${name}`);
   }),
+  awaitConnectorReady: vi.fn(async (name: string) => {
+    calls.push(`await ${name}`);
+  }),
 }));
 
 vi.mock("./webSetup", () => ({
@@ -89,7 +92,9 @@ describe("the setup store on the web", () => {
 
   it("enables Jupyter by relay alone — no token ever reaches this side", async () => {
     await useSetupStore.getState().enableJupyter();
-    expect(calls).toEqual(["provision jupyter", "settle jupyter"]);
+    // The trailing await is the sidecar-reload wait, so the refresh that
+    // follows sees the entry the HOST wrote.
+    expect(calls).toEqual(["provision jupyter", "settle jupyter", "await jupyter"]);
     expect(putConnector).not.toHaveBeenCalled();
   });
 });

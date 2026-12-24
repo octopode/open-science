@@ -44,6 +44,9 @@ pub async fn setup_science_mcp(app: AppHandle, package: String) -> Result<String
     if !is_safe_package(&package) {
         return Err("invalid package name".into());
     }
+    // One run at a time, from the desktop OR the gateway: two uv runs into
+    // the shared env race each other. Released on drop, panics included.
+    let _guard = crate::host_ops::TaskGuard::begin("science")?;
     let dir = env_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 

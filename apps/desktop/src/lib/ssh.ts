@@ -12,6 +12,8 @@ import { create } from "zustand";
 import { isTauri, sshSessions, sshSharingSupported, type SshSession } from "./tauri";
 import { sshAnswer, sshConnect, sshDisconnect, sshState } from "./compute";
 import { isGatewayWeb } from "./webMode";
+import { needsElevation } from "./webSettings";
+import i18n from "@/i18n";
 
 interface SshState {
   /** Live state per host, mirrored from the `ssh:state` event. */
@@ -41,6 +43,12 @@ let started = false;
  *  motion — a connection authenticating, a prompt waiting, the dialog open. */
 let webPoll: ReturnType<typeof setTimeout> | null = null;
 
+/** Hosts whose LAST local action failed. The host's snapshot may still say
+ *  "prompt" (a refused answer leaves the question standing), and applying it
+ *  verbatim would erase the error under the user within a second. The failure
+ *  stays until the user acts on that host again. */
+const failedLocally = new Set<string>();
+
 export const useSshStore = create<SshState>((set, get) => {
   // One snapshot in, from the desktop's `ssh:state` event or the web poll. A
   // question nobody can see blocks the work that triggered it — so a pending
@@ -49,13 +57,21 @@ export const useSshStore = create<SshState>((set, get) => {
   // (the card takes over from there).
   const apply = (payload: SshSession[]) => {
     const sessions = Object.fromEntries(payload.map((s) => [s.host, s]));
+    // A locally-recorded failure outranks a snapshot still showing the SAME
+    // standing prompt (a refused answer does not advance it): keep the error
+    // on screen and do not re-open the dialog. Any other remote status is
+    // real progress — the desktop side may have answered — and wins.
+    for (const host of [...failedLocally]) {
+      const kept = get().sessions[host];
+      const remote = sessions[host]?.status;
+      // Absent from the snapshot (the refused action never started a host
+      // session) keeps the local failure too.
+      if (kept && (remote === undefined || remote === "prompt")) sessions[host] = kept;
+      else failedLocally.delete(host);
+    }
     const { dialogHost } = get();
-    const asking = payload.find((s) => s.status === "prompt");
-    set({
-      sessions,
-      dialogHost: asking ? asking.host : dialogHost,
-      submitting: false,
-    });
+    const asking = payload.find((s) => s.status === "prompt" && !failedLocally.has(s.host));
+    set({ sessions, dialogHost: asking ? asking.host : dialogHost });
     if (dialogHost && sessions[dialogHost]?.status === "connected") {
       set({ dialogHost: null });
     }
@@ -88,9 +104,12 @@ export const useSshStore = create<SshState>((set, get) => {
       // The shared connection lives on the desktop host; the gateway relays
       // its state to the owner. A named account (403) reads as unsupported.
       try {
-        const { sessions, sharing } = await sshState();
+        const { sharing } = await sshState();
         set({ sharingSupported: sharing });
-        apply(sessions);
+        // The first snapshot through the pump: if something is already in
+        // motion (the desktop window or another tab started it), keep
+        // following it instead of freezing on the first read.
+        pump();
       } catch {
         set({ sharingSupported: false });
       }
@@ -110,11 +129,13 @@ export const useSshStore = create<SshState>((set, get) => {
   },
 
   connect: async (host) => {
+    failedLocally.delete(host);
     set({ dialogHost: host });
     try {
       await sshConnect(host);
       if (isGatewayWeb) pump();
     } catch (e) {
+      failedLocally.add(host);
       set((s) => ({
         sessions: {
           ...s.sessions,
@@ -123,7 +144,7 @@ export const useSshStore = create<SshState>((set, get) => {
             status: "failed",
             prompt: null,
             notice: null,
-            error: e instanceof Error ? e.message : String(e),
+            error: sshError(e),
           },
         },
       }));
@@ -133,11 +154,14 @@ export const useSshStore = create<SshState>((set, get) => {
   answer: async (secret) => {
     const host = get().dialogHost;
     if (!host) return;
+    failedLocally.delete(host);
     set({ submitting: true });
     try {
       await sshAnswer(host, secret);
+      set({ submitting: false });
       if (isGatewayWeb) pump();
     } catch (e) {
+      failedLocally.add(host);
       set((s) => ({
         submitting: false,
         sessions: {
@@ -147,7 +171,7 @@ export const useSshStore = create<SshState>((set, get) => {
             host,
             status: "failed",
             prompt: null,
-            error: e instanceof Error ? e.message : String(e),
+            error: sshError(e),
           },
         },
       }));
@@ -172,6 +196,13 @@ export const useSshStore = create<SshState>((set, get) => {
   },
   };
 });
+
+/** The failure as the dialog should show it: the elevation refusal names the
+ *  fix (the unlock lives in Settings, not in this dialog). */
+function sshError(e: unknown): string {
+  if (needsElevation(e)) return i18n.t("settings:web.needsUnlock");
+  return e instanceof Error ? e.message : String(e);
+}
 
 /** Whether a host's shared connection is live right now. */
 export function isSignedIn(sessions: Record<string, SshSession>, host: string): boolean {
