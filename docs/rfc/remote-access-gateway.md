@@ -141,10 +141,19 @@ bidirectional framing.)
 | Memory | `GET\|PUT /v1/memory?scope=&dir=` | `runtime::memory_path` | owner reads with the token, writes elevated; 256 KB cap (413); a project dir must resolve inside the workspace and a symlinked target is refused either way. Audited as `memory.write` with scope, byte count and a sha-256 prefix — never the content |
 | Agent models | `GET /v1/agent-models`, `PUT /v1/agent-models/:agent` `{model?, variant?}` | `runtime::set_agent_model` / `set_agent_variant` | elevated writes; names validated (≤200 chars, no control characters); applied without a restart (OpenCode 2 reads the edit) |
 | Account select / remove | `POST /v1/acp/accounts/select` `{kind, id?}` (no id = the agent's own sign-in), `DELETE /v1/acp/accounts/:kind/:id` | the host `Acp` trait → `agent_accounts::select` / `remove_checked` | behind Allow agents, elevated. Remove is refused (409) while a sign-in, a running agent child or a CLI still runs as the account, and on the desktop also deletes the account's keychain entry — removing the folder alone would orphan a live credential. Audited as `acp.account_select` / `acp.account_remove` |
+| Connectors | `GET /v1/connectors` (names, types, status, env NAMES), `PUT\|DELETE /v1/connectors/:name`, `POST /v1/connectors/:name/oauth` → `{url, expires}`, `GET …/oauth` (attempt status), `POST …/oauth/callback` `{url}` (the paste), `DELETE …/oauth` | `connectors.rs` + the sidecar's own `/api/integration` OAuth | owner only (named accounts 403 on the whole subtree); reads with the token, writes elevated. Entry names `[A-Za-z0-9._-]`≤64; a write refuses any `__redacted__` value so a masked read can never overwrite a real one; `GET /v1/opencode-config` masks every mcp env value, header value and `command[1..]` **structurally** (key-name heuristics missed real keys). OAuth by paste: the sidecar's callback listener binds a random loopback port the gateway records per attempt (ONE in flight; 409 names the holder); the user's browser dead-ends on `127.0.0.1:<port>/callback?…`, pastes that address back, and the gateway forwards ONLY its validated query to the recorded port with a dedicated no-redirect client — the query (it carries the code) is never logged or audited. Audited: `connector.add` (shape summary, env names only), `connector.remove`, `connector.oauth_start`, `connector.oauth_callback` (name only), `connector.oauth_forget` |
+| Compute | `GET /v1/compute` (saved machines + ssh-config picker), `POST /v1/compute/machines` `{host, label?}`, `DELETE /v1/compute/machines/:host`, `POST /v1/compute/probe\|jobs\|cancel` `{host, job?}`, `GET /v1/compute/ssh` (sessions + sharing), `POST /v1/compute/ssh` `{host}`, `POST /v1/compute/ssh/answer` `{host, secret}`, `DELETE /v1/compute/ssh/:host`, `GET /v1/compute/modal` | the host `HostOps` trait → `compute.rs`, `ssh_session.rs`, `modal.rs` (absent — `osd server` — every route answers 409) | owner only. Local reads ride the token; **anything that opens an SSH connection (probe, queue, cancel, the sign-in) is elevated** — remote connections require the user's approval, and from a browser the passphrase is that approval. Hosts and job ids are enforced by the host's own gates (`is_safe_host`, `is_safe_job_id`, args after `--`) — the gateway adds no second copy to drift. The sign-in answer (a password/one-time code on its way to the PTY) additionally requires a **loopback peer**, is one line ≤512 bytes, and is never stored, logged or audited in value; the web client POLLS `GET /v1/compute/ssh` (1 s while anything is in motion) since it cannot hear `ssh:state` events. Audited host-only: `compute.machine_add/remove`, `compute.probe`, `compute.jobs`, `compute.cancel` (with the job id), `compute.ssh_connect/answer/disconnect` |
+| Provisioning | `GET /v1/setup` → `{tasks: {science\|jupyter\|browser: {running, line, error}}, sciencePython, jupyter: {installed, running}}`, `POST /v1/setup/science` `{package}`, `POST /v1/setup/jupyter`, `POST /v1/setup/browser` | `host_ops.rs` task registry + the same `uv`/sidecar flows the desktop runs | owner only; starting a run is elevated (installing dependencies is approval-gated), progress reads with the token. A run outlives any request: the host spawns it and mirrors the desktop's `setup-progress` lines into the registry; one run per task (409 while live). Package names are gated by the host's `is_safe_package`. **Jupyter's entry is written host-side** — its DTO is installed/running only, because the full status carries the kernel token, which has no business on the wire. Audited: `setup.science` (the package), `setup.jupyter`, `setup.browser` |
+| Browser control | `GET /v1/browser` → `{bins, chrome, profiles, proxy, current}`, `POST /v1/browser/close` | `HostOps` → `browser.rs`; the entry itself goes through `PUT /v1/connectors/open-science-browser` | owner only; the state read rides the token (paths and flags, no secrets), closing the daemon is elevated. The entry is still built by `lib/browser.ts` — one place knows its shape — from host-resolved pieces; `current` exists because the web client's config reads are masked. "Show the window" is hidden on the web: the window opens on the desktop's screen |
 
 **Never over the wire:** API keys / secrets. They live in the OS keychain and
 must never appear in any endpoint, event, log, or export — regardless of client
-or claimed purpose. Provider/MCP *key* configuration stays desktop-only.
+or claimed purpose. Provider *key* configuration stays desktop-only. One
+deliberate asymmetry since the connectors work: the owner's unlocked browser
+may **send** an MCP env value inward (`PUT /v1/connectors` — the same value the
+desktop form takes), but no route ever serves one back out — lists carry env
+NAMES, config reads are structurally masked, and a masked value is refused on
+write so it can never round-trip over a real one.
 
 ### Remote ACP agents — why the desktop-only rule was reversed
 
@@ -265,6 +274,66 @@ available only to the person who knows it, not to everything that holds the
 token. The web client also exposes only settings that cannot lock the owner
 out: of the remote section, `remote.terminal` and `remote.acp` — never
 enable/LAN/mode, whose wrong value from afar is a one-way door.
+
+### Connectors, Compute & Browser over the web — intent crosses, capability stays
+
+Three more Settings sections reach the owner's browser, and each one met the
+same question in a different costume: *the capability lives on the desktop —
+what, exactly, may cross the wire?* The answers share one rule. **Intent
+crosses; capability stays.** The browser says "sign this connector in",
+"probe this machine", "install this package", "use this Chrome profile"; the
+desktop holds the credentials, the ssh keys, the interpreter, the paths, and
+performs the act with its own gates.
+
+**Connector OAuth, by paste.** The sidecar's OAuth callback listener binds a
+random loopback port per attempt, and `oauth.redirectUri` does not decouple
+from it (verified against the live engine: the setting *moves* the listener).
+So a remote browser can never be redirected into the callback — the flow
+dead-ends, by design of loopback OAuth, on an unreachable `127.0.0.1` page.
+Rather than rewrite redirect URIs (which breaks the desktop flow and leaves
+config residue) or open an unauthenticated forwarder (a CSRF/DoS surface the
+security review killed), the user pastes that final address back into the
+page they started from. The gateway validates it against the ONE attempt it
+recorded — loopback host, the exact recorded port, the `/callback` path — and
+forwards only the query, once, with a dedicated client that follows no
+redirects. The pasted query carries the authorization code, so it is never
+logged, never audited, and consumed on delivery. Works from a phone over any
+tunnel; costs one paste.
+
+**Compute, through one host trait.** Probing machines, reading Slurm queues
+and the interactive sign-in (#73) run the user's own `ssh` with the user's
+own keys — only the desktop can do that. `osd-core` gains one optional
+`HostOps` trait (absent — `osd server`, tests — the routes answer 409), and
+the workbench implements it by delegating to the *same functions the window
+calls*, so validation lives once, host-side. The elevation does double duty
+here: the project's safety default says remote connections need the user's
+approval, and from a browser the passphrase is that approval — so every
+route that opens a connection is elevated, while local reads (the saved
+list, session snapshots) ride the token. The sign-in answer is the one place
+a foreign credential crosses: it additionally requires a loopback peer (it
+must ride a tunnel, never cleartext LAN), is capped at one clean line, and
+exists only in flight. Honest limits: the shared master is host-owned, so
+web revocation kills no ssh session; and the desktop may surface the same
+prompt — that is one sign-in seen from two places, not two sign-ins.
+
+**Provisioning, by poll.** A `uv` install outlives any request, so the host
+runs it and the browser polls `GET /v1/setup` for the same lines the desktop
+streams as `setup-progress` events — no new event plumbing, one run per task.
+Jupyter is the sharp case: its MCP entry carries the kernel token, so the
+host runs the *whole* enable (setup → start → register) and the web client
+only ever learns installed/running.
+
+**Browser control, paths at home.** The entry is a connector write like any
+other, and `lib/browser.ts` stays the only place that knows its shape. What
+the web cannot know — sidecar paths, the detected Chrome, profiles, the
+effective proxy, and the live entry's settings (its own config reads are
+structurally masked) — comes from one host read. Reconfiguration keeps the
+desktop's only-safe order: close the daemon, remove the old entry (whose
+environment would deep-merge under a plain re-add), reconnect, write anew.
+
+What stays desktop-only after all this: **Computer Use** (native permission
+state and a helper window no gateway can reach) — and the lockout-shaped
+remote switches, as before.
 
 ### Permission model — one ladder, two resolutions
 
